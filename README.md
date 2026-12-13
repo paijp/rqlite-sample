@@ -227,10 +227,79 @@ Web コンテナは `podman update --restart always <コンテナ名>` とし、
 試験(3台):全部をこの形に移したあと、**3台を同時に再起動**しました。何も手を加えずに約2分で、
 sys・t1 とも全ノード正常、ラウンドロビンの名前と各ノードの名前(3つ)の HTTPS がすべて 200 に戻りました。
 
+## 1台から始める・ホストを足す
+
+ここでは例として、ホストの IP を `192.0.2.1`、`192.0.2.2`、`192.0.2.3` とします。
+
+### 1. ホストにインストールする(どのホストも同じ)
+
+```sh
+# root で。podman と golang、git は OS のパッケージから
+git clone https://github.com/paijp/rqlite-sample /usr/local/src/rqlite-sample
+cd /usr/local/src/rqlite-sample
+(cd rqrelay && go build -o /usr/local/bin/rqrelay .)
+install -m 0755 scripts/rqsys scripts/rqguard scripts/rqzone-export scripts/rqcert-export \
+  scripts/rqacme-hook scripts/rqpeers scripts/rqpeers-export scripts/rqrelay-nft /usr/local/sbin/
+install -m 0644 systemd/*.service /etc/systemd/system/
+useradd -r -s /sbin/nologin rqrelay
+install -d -m 0750 -g rqrelay /etc/rqrelay
+install -d /etc/rqlite
+cd /etc/rqrelay
+/usr/local/bin/rqrelay keygen node.key      # 表示された公開鍵を控える
+/usr/local/bin/rqrelay cert node.key > node.crt
+chgrp rqrelay node.key node.crt && chmod 0640 node.key node.crt
+```
+
+- `node.key` と `node.crt` は、relay 用の nginx の `ssl_certificate_key`・`ssl_certificate` にも使います(相手はこの鍵を固定して確認します)。
+- relay(ユーザー rqrelay)が鍵を読めるよう、`/etc/rqrelay` と `node.key` のグループを rqrelay にします。
+  **試験で、これを忘れて relay が `permission denied` で起動しなかった**ことがあります。
+- `sudo` では `/usr/local/bin` がパスに入らないことがあります。上の例はフルパスで書いています。
+
+続けて、`/etc/rqrelay/relay.env`、`/etc/rqguard.env`、`/etc/rqlite/rqcert-export.env`(必要なら `/etc/rqrelay/nft.env`)を書きます(「そのほかの自動起動」参照)。
+
+### 2. 1台目:クラスタを作る
+
+`/etc/rqrelay/peers` には自分の行だけを書き、`JOIN` を**空**にしてノードを起動します。
+
+```sh
+cat > /etc/rqlite/sys.env <<E
+NODE_ID=host1
+ADV=192.0.2.1
+JOIN=
+IMAGE=docker.io/rqlite/rqlite@sha256:...
+E
+systemctl enable --now rqrelay-helper rqrelay-relay rqlite@sys
+```
+
+`JOIN` が空で起動できるのは、そのクラスタの最初のノードを作るときだけです(空のデータで起動すると、自分1台のクラスタを作るため)。
+2台目以降を足したら、1台目の `JOIN` にもほかのノードを書いておきます。
+
+### 3. 2台目以降:ホストを足す
+
+1. 新しいホストで「1. インストール」を行い、公開鍵を控える。
+2. **全ホスト**の `/etc/rqrelay/peers` に新しいホストの行(`IP 公開鍵 [SNI]`)を足し、新しいホストにも同じファイルを置く。
+   relay は変更を自動で読み直します。
+3. 新しいホストで `JOIN` に既存ノードを書いて起動する(`JOIN=192.0.2.1:4002,192.0.2.2:4002`)。
+
+### 4. ホストを外す・入れ直す
+
+1. 残るホストのどれかで、そのノードをクラスタから外す:pod 内の `DELETE /remove`、本文 `{"id":"<NODE_ID>"}`。
+2. 外したホストの行を各ホストの peers から消す(入れ直すなら、新しい公開鍵に書き換える)。
+3. 入れ直すなら、データ(`rq-<クラスタ名>-data` ボリューム)を消してから 3. と同じ手順で起動する。
+
+### 試験(3台)
+
+| 試験 | 結果 |
+|---|---|
+| 新しいクラスタ demo を host2 1台で作り、書き込む | 1台でリーダーになり、書き込めた |
+| host3 を足して2台に | 参加・同期した。host3(フォロワー)からの書き込みもリーダーへ転送された |
+| 2台のうち host3 を止める | 書き込めない(`leader not found`)。2台では1台も止められないことを確認 |
+| host1 を足して3台に。最初の host2 の `JOIN` をほかの2台に変えてから host2 を止める | 書き込めた。host2 を起動し直すと最新の内容に追いついた |
+| host2 を sys・t1・demo から外し、rqrelay・スクリプト・ユニット・鍵・データ・ユーザーをすべて消して、公開リポジトリから入れ直す(新しい鍵、peers は手で配布) | 3クラスタとも参加・同期し(sys の rr 29行も一致)、Web も 200 に戻った。relay 用コンテナを再起動してアドレスが変わったが、`rqrelay-nft` が自動でルールを直した |
+
 ## まだ入っていないもの
 
 - Web コンテナ(nginx)の設定例、証明書の再読み込みスクリプト
-- 1台から始める手順、ノードの追加と削除の手順
 - デバイス側のサンプル(Wio LTE)
 - バックアップ(投票しない non-voter ノードを参加させて、そこでバックアップを取る想定)
 - 試験用の値(IP、ドメイン)を置き換え用の値に分けること
