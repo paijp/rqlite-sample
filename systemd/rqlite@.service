@@ -1,0 +1,32 @@
+# rqlite node of cluster %i in a --network none pod (rqrelay carries 4002).
+# Settings: /etc/rqlite/%i.env (NODE_ID, ADV, JOIN, IMAGE).
+# JOIN is given to every node except the very first node of a new cluster
+# (leave it empty there, once).  The node keeps asking to join every 10 s and
+# never gives up: a node that is already a member runs raft meanwhile and
+# simply rejoins when a leader appears, and a new node can never bootstrap a
+# cluster of its own (rqlite does that when started without -join and with no
+# state, which an earlier failed join attempt can leave behind looking like
+# state).  systemd restarts the node only if it exits anyway: 5 s at first,
+# up to every 5 min.
+[Unit]
+Description=rqlite node of cluster %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/rqlite/%i.env
+ExecStartPre=-/usr/bin/podman rm -f -i rq-%i-db
+ExecStartPre=/bin/sh -c 'podman pod exists rq-%i || podman pod create --network none --label rqcluster=%i --name rq-%i'
+ExecStart=/usr/bin/podman run --rm --pod rq-%i --name rq-%i-db -v rq-%i-data:/rqlite/file \
+  -e NODE_ID=${NODE_ID} -e ADV=${ADV} -e JOIN=${JOIN} --entrypoint /bin/sh ${IMAGE} -c \
+  'J=""; if [ -n "$JOIN" ]; then J="-join $JOIN -join-attempts 2000000000 -join-interval 10s"; fi; \
+   exec /bin/rqlited -node-id "$NODE_ID" -http-addr 127.0.0.1:4001 -raft-addr 127.0.0.1:4002 -raft-adv-addr "$ADV:4002" $J /rqlite/file/data'
+ExecStop=/usr/bin/podman stop -t 15 rq-%i-db
+Restart=always
+RestartSec=5
+RestartSteps=6
+RestartMaxDelaySec=300
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
