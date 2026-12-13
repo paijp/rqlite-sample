@@ -4,23 +4,27 @@
 #   rqpeers add <ip> <pubkey> [sni] [note]     add or replace a host
 #   rqpeers del <ip>
 # The pubkey is what `rqrelay pubkey /etc/rqrelay/node.key` prints on that host.
+# Every change raises the serial (YYYYMMDDnn, like a DNS zone) in the same
+# transaction, and rqpeers-export rewrites each host's file when it sees it.
 set -e
 Q=/usr/local/sbin/rqsys
 esc() { printf '%s' "$1" | sed "s/'/''/g"; }
-init='CREATE TABLE IF NOT EXISTS peer (ip TEXT PRIMARY KEY, pubkey TEXT NOT NULL, sni TEXT, note TEXT, updated INTEGER)'
+init='CREATE TABLE IF NOT EXISTS peer (ip TEXT PRIMARY KEY, pubkey TEXT NOT NULL, sni TEXT, note TEXT, updated INTEGER)", "CREATE TABLE IF NOT EXISTS peer_serial (id INTEGER PRIMARY KEY CHECK (id = 1), serial INTEGER NOT NULL)'
+bump="INSERT INTO peer_serial (id, serial) VALUES (1, CAST(strftime('%Y%m%d', 'now') AS INTEGER) * 100) ON CONFLICT(id) DO UPDATE SET serial = max(serial + 1, excluded.serial)"
 case "$1" in
 list)
-	$Q query '["SELECT ip, pubkey, sni, note FROM peer ORDER BY ip"]' ;;
+	$Q query '["SELECT serial FROM peer_serial", "SELECT ip, pubkey, sni, note FROM peer ORDER BY ip"]' ;;
 add)
 	[ -n "$3" ] || { echo "usage: rqpeers add <ip> <pubkey> [sni] [note]" >&2; exit 2; }
 	printf '%s' "$3" | grep -Eq '^[A-Za-z0-9_-]{43}$' || { echo "rqpeers: bad pubkey" >&2; exit 2; }
 	python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$2" 2>/dev/null || { echo "rqpeers: bad ip" >&2; exit 2; }
 	printf '%s' "${4:-rqrelay}" | grep -Eq '^[A-Za-z0-9.-]{1,253}$' || { echo "rqpeers: bad sni" >&2; exit 2; }
 	note=$(printf '%s' "$5" | tr -d '"\\\n')
-	$Q execute "[\"$init\", \"INSERT INTO peer (ip, pubkey, sni, note, updated) VALUES ('$(esc "$2")', '$(esc "$3")', '$(esc "${4:-rqrelay}")', '$(esc "$note")', strftime('%s','now')) ON CONFLICT(ip) DO UPDATE SET pubkey=excluded.pubkey, sni=excluded.sni, note=excluded.note, updated=excluded.updated\"]" ;;
+	$Q execute "[\"$init\", \"INSERT INTO peer (ip, pubkey, sni, note, updated) VALUES ('$(esc "$2")', '$(esc "$3")', '$(esc "${4:-rqrelay}")', '$(esc "$note")', strftime('%s','now')) ON CONFLICT(ip) DO UPDATE SET pubkey=excluded.pubkey, sni=excluded.sni, note=excluded.note, updated=excluded.updated\", \"$bump\"]" ;;
 del)
 	[ -n "$2" ] || { echo "usage: rqpeers del <ip>" >&2; exit 2; }
-	$Q execute "[\"DELETE FROM peer WHERE ip = '$(esc "$2")'\"]" ;;
+	python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$2" 2>/dev/null || { echo "rqpeers: bad ip" >&2; exit 2; }
+	$Q execute "[\"$init\", \"DELETE FROM peer WHERE ip = '$(esc "$2")'\", \"$bump\"]" ;;
 *)
 	echo "usage: rqpeers list | add <ip> <pubkey> [sni] [note] | del <ip>" >&2; exit 2 ;;
 esac
