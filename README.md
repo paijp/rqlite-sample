@@ -77,7 +77,7 @@ scripts/    試験用のスクリプト(下表)
 | `scripts/rqzone-export` | sys クラスタの `zone` と `rr` 表から named のゾーンファイルとゾーン一覧を生成(60秒ごと) |
 | `scripts/rqacme-hook` | certbot の DNS-01 用のフック。TXT を sys クラスタに書き、全 NS に反映されるまで待つ。発行した証明書を `cert` 表に保存 |
 | `scripts/rqcert-export` | `cert` 表の証明書を各ホストの `/etc/rqcert/<名前>/` に書き出し、変わったら `RELOAD` を実行 |
-| `scripts/rqpeers-export` | sys クラスタの `peer` 表から、シリアルが新しいときだけ relay の peers を書き出す(30秒ごと) |
+| `scripts/rqpeers-export` | (選択、既定は無効)sys クラスタの `peer` 表から、シリアルが新しいときだけ relay の peers を書き出す(30秒ごと) |
 | `scripts/rqpeers` | sys クラスタの `peer` 表を編集する(`list`、`add`、`del`) |
 | `scripts/rqguard` | アプリ用クラスタ(例:t1)が不健全なとき、Web のポートへの新しい接続に RST を返す。クライアント(ブラウザなど)に次の IP を試させるため |
 | `scripts/rstserver.py` | 試験用。接続のいろいろな段階で RST を返すサーバ |
@@ -116,9 +116,16 @@ rqlite は pod の中だけで待ち受け、ホストの外にも中にもポ�
 |---|---|---|
 | DNS のゾーン | sys クラスタ(`zone`、`rr` 表) | `rqzone-export` がゾーンファイルと named のゾーン一覧を書き出す(60秒ごと) |
 | 証明書 | sys クラスタ(`cert` 表) | `rqcert-export` が `/etc/rqcert/<名前>/` に書き出し、Web サーバを再読み込みする |
-| 「IP と公開鍵」の一覧(`/etc/rqrelay/peers`) | sys クラスタ(`peer` 表とシリアル) | `rqpeers-export` がシリアルを比べて書き出す(30秒ごと)。relay はファイルの変更を検知して読み直す |
+| 「IP と公開鍵」の一覧(`/etc/rqrelay/peers`) | **既定:手で書いて全ホストに配る(ssh、MCP など)**。選択:sys クラスタ(`peer` 表とシリアル) | relay がファイルの変更を検知して読み直す。選択時は `rqpeers-export` がシリアルを比べて書き出す(30秒ごと) |
 
-#### peers の配り方(zone ファイルと同じくシリアルで管理)
+#### peers の配り方
+
+**既定(推奨、3〜5台程度)**:`/etc/rqrelay/peers` を手で書き、同じファイルを ssh や MCP で全ホストに配ります。
+先頭の `# serial N`(`YYYYMMDDnn`)を更新のたびに上げておくと、どのホストのファイルが新しいかを見比べられます。
+
+**選択:sys クラスタで配る**:各ホストで `touch /etc/rqrelay/peers-from-db` とし、`rqpeers-export` を常駐させます。
+このファイルがないと `rqpeers-export` は「無効」とログに出してすぐ終了します。以下はこの方式の説明です。
+
 
 原本は sys クラスタの `peer` 表(`ip`、`pubkey`、`sni`、`note`)とシリアル(`peer_serial`)です。
 `rqpeers add/del` は、表の変更とシリアルの加算を1回のトランザクションで行います。

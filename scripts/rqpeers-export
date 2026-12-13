@@ -2,6 +2,11 @@
 # rqpeers-export: write rqrelay's peer list from the system cluster (test version).
 # Run as root.
 #
+# OPTIONAL, off by default.  With a few hosts, write /etc/rqrelay/peers by
+# hand and copy the same file to every host (ssh, MCP, ...), keeping the
+# "# serial N" line up to date so the newest file is easy to tell.  To let
+# the sys cluster distribute it instead, create /etc/rqrelay/peers-from-db.
+#
 # The original is the sys cluster's `peer` table (ip, pubkey, sni, note) and
 # its serial in `peer_serial`, edited with `rqpeers`.  The file
 # /etc/rqrelay/peers starts with "# serial N" and is written only when the
@@ -25,6 +30,7 @@ GROUP = os.environ.get("GROUP", "rqrelay")
 KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")      # Ed25519 public key, base64url
 SNI = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 SERIAL = re.compile(r"^#\s*serial\s+(\d+)\s*$")
+ENABLE = os.environ.get("ENABLE", "/etc/rqrelay/peers-from-db")
 
 def log(*a): print(time.strftime("%F %T"), *a, flush=True)
 
@@ -93,6 +99,10 @@ def once():
     except KeyError: pass
     os.rename(OUT + ".new", OUT)
     log(f"written {OUT}: serial {have} -> {serial}, {len(rows)} peers")
+
+if not os.path.exists(ENABLE):
+    log(f"disabled (create {ENABLE} to distribute {OUT} through the sys cluster)")
+    sys.exit(0)
 
 while True:
     try: once()
