@@ -1,0 +1,14 @@
+[Unit]
+Description=rqguard: RST on the web ports while an app cluster has no leader
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+# /etc/rqguard.env:  ALLOW="<peer IPs>, <admin clients>"  CLUSTERS=t1
+EnvironmentFile=/etc/rqguard.env
+ExecStart=/usr/local/sbin/rqguard
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

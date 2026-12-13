@@ -202,10 +202,33 @@ rqlite は pod の中だけで待ち受け、ホストの外にも中にもポ�
 さらにそのホストの rqguard は、そのクラスタを「正常」と見て Web の遮断を解きました。
 このため、終了と再起動で間隔を伸ばす方式はやめ、`-join` を常に付けて無期限に試み続ける形にしています。
 
+## そのほかの自動起動(systemd)
+
+`systemd/` のユニットを `/etc/systemd/system/` に置き、`systemctl enable --now` で有効にします。
+
+| ユニット | 役割 | 設定ファイル |
+|---|---|---|
+| `rqrelay-helper` | 各 rqlite ポッドの中で 4002 をリレーへ向ける(root) | なし |
+| `rqrelay-relay` | 443 でホスト間をつなぐ(ユーザー rqrelay)。helper を再起動すると一緒に再起動 | `/etc/rqrelay/relay.env`:`SELF=<このホストの IP>`、`LISTEN=127.0.0.1:14080` |
+| `rqguard` | アプリ用クラスタにリーダーがいない間、Web のポートに RST を返す | `/etc/rqguard.env`:`ALLOW="<相手ホストの IP>, <管理用の接続元>"` |
+| `rqzone-export` | sys クラスタからゾーンファイルを書き出す | `/etc/rqlite/rqzone-export.env`(任意) |
+| `rqcert-export` | sys クラスタから証明書を書き出し、変わったら `RELOAD` を実行 | `/etc/rqlite/rqcert-export.env`:`RELOAD="systemctl reload nginx"` |
+| `rqpeers-export` | (任意)peers を sys クラスタから書き出す。`/etc/rqrelay/peers-from-db` がなければ起動しない | なし |
+| `rqrelay-nft` | (必要な場合だけ)下記参照 | `/etc/rqrelay/nft.env` |
+
+**nginx をコンテナで動かし、ファイアウォールが既定で拒否する場合**(`rqrelay-nft`):
+nginx からリレーへの接続(`LISTEN`)と、ユーザー rqrelay から相手の 443 への接続を許可するルールが必要です。
+コンテナのアドレスは作り直すと変わるため、`rqrelay-nft` が10秒ごとにコンテナのアドレスと peers を調べ、
+違っていればルールを入れ替えます(`TABLE="inet filter"`、`WEB=<コンテナ名>`、`LISTEN_IP=<ブリッジのアドレス>`)。
+ホストの nginx が `127.0.0.1:14080` へ渡す構成では不要です。
+
+Web コンテナは `podman update --restart always <コンテナ名>` とし、`podman-restart.service` を有効にして起動時に戻します。
+
+試験(3台):全部をこの形に移したあと、**3台を同時に再起動**しました。何も手を加えずに約2分で、
+sys・t1 とも全ノード正常、ラウンドロビンの名前と各ノードの名前(3つ)の HTTPS がすべて 200 に戻りました。
+
 ## まだ入っていないもの
 
-- rqrelay、補助スクリプト、Web コンテナの自動起動(rqlite のノードは systemd 化済み)
-- nft ルールの永続化
 - Web コンテナ(nginx)の設定例、証明書の再読み込みスクリプト
 - 1台から始める手順、ノードの追加と削除の手順
 - デバイス側のサンプル(Wio LTE)

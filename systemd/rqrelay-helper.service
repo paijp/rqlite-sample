@@ -1,0 +1,12 @@
+[Unit]
+Description=rqrelay helper: redirects tcp/4002 inside each rqlite pod to the relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/rqrelay helper
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

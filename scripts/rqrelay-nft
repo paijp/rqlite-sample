@@ -1,0 +1,35 @@
+#!/bin/sh
+# rqrelay-nft: keep two rules in a host firewall whose chains drop by default,
+# for a host whose nginx (the TLS end of rqrelay) runs in a container:
+#   input : WEB container -> LISTEN_IP:PORT   (nginx hands the stream to the relay)
+#   output: user rqrelay  -> peers' tcp/443   (only if the output chain exists)
+# The container's address changes when it is recreated, so the rules are
+# rechecked every 10 s and replaced when they differ. Run as root.
+#   TABLE (e.g. "inet filter")  WEB (container name)  LISTEN_IP  PORT=14080
+: "${TABLE:?set TABLE}" "${WEB:?set WEB}" "${LISTEN_IP:?set LISTEN_IP}"
+PORT=${PORT:-14080}
+PEERS=${PEERS:-/etc/rqrelay/peers}
+TAG=rqrelay-nft
+
+handles() { nft -a list chain $TABLE "$1" 2>/dev/null | sed -n "s/.*comment \"$TAG\" # handle \([0-9]*\)$/\1/p"; }
+remove() { for c in input output; do for h in $(handles $c); do nft delete rule $TABLE $c handle "$h"; done; done; }
+[ "$1" = --remove ] && { remove; exit 0; }
+
+uid=$(id -u rqrelay) || exit 1
+have=
+while :; do
+	wip=$(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$WEB" 2>/dev/null)
+	pips=$(awk '!/^#/ && NF {print $1}' "$PEERS" | paste -sd, - | sed 's/,/, /g')
+	want="$wip|$pips"
+	[ -n "$(handles input)" ] || have=
+	if [ -n "$wip" ] && [ "$want" != "$have" ]; then
+		remove
+		nft insert rule $TABLE input ip saddr "$wip" ip daddr "$LISTEN_IP" tcp dport "$PORT" accept comment "\"$TAG\""
+		if [ -n "$pips" ] && nft list chain $TABLE output >/dev/null 2>&1; then
+			nft insert rule $TABLE output meta skuid "$uid" ip daddr "{ $pips }" tcp dport 443 accept comment "\"$TAG\""
+		fi
+		echo "rules: web $wip, peers $pips"
+		have=$want
+	fi
+	sleep 10
+done

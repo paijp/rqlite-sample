@@ -1,0 +1,14 @@
+[Unit]
+Description=rqcert-export (reads the sys cluster, writes local files)
+After=network-online.target rqlite@sys.service
+Wants=network-online.target
+
+[Service]
+# RELOAD="systemctl reload nginx" (default: nothing)
+EnvironmentFile=-/etc/rqlite/rqcert-export.env
+ExecStart=/usr/local/sbin/rqcert-export
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

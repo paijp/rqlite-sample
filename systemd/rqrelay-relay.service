@@ -1,0 +1,19 @@
+[Unit]
+Description=rqrelay relay: carries raft traffic between hosts over 443
+After=network-online.target rqrelay-helper.service
+Wants=network-online.target
+Requires=rqrelay-helper.service
+PartOf=rqrelay-helper.service
+
+[Service]
+# /etc/rqrelay/relay.env:  SELF=<this host's public IP>  LISTEN=127.0.0.1:14080
+EnvironmentFile=/etc/rqrelay/relay.env
+ExecStart=/usr/local/bin/rqrelay relay -self ${SELF} -listen ${LISTEN}
+User=rqrelay
+Group=rqrelay
+# LISTEN may be on a container bridge that appears only after podman starts
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

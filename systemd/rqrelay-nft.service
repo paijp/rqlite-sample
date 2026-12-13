@@ -1,0 +1,16 @@
+# Only for hosts whose firewall drops by default and whose nginx runs in a
+# container (see rqrelay-nft). Not needed with a host nginx on 127.0.0.1.
+[Unit]
+Description=rqrelay firewall rules (follow the web container's address)
+After=network-online.target nftables.service podman-restart.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/rqrelay/nft.env
+ExecStart=/usr/local/sbin/rqrelay-nft
+ExecStopPost=/usr/local/sbin/rqrelay-nft --remove
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

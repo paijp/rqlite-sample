@@ -1,0 +1,13 @@
+[Unit]
+Description=rqzone-export (reads the sys cluster, writes local files)
+After=network-online.target rqlite@sys.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=-/etc/rqlite/rqzone-export.env
+ExecStart=/usr/local/sbin/rqzone-export
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
