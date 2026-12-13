@@ -1,0 +1,51 @@
+#!/usr/bin/python3
+# rqcert-export: write the certificates stored in the system cluster to files (test version).
+# /etc/rqcert/<name>/{fullchain.pem,privkey.pem}; when a file changes, run RELOAD.
+# When the cluster cannot answer, the old files stay in use.
+import json, os, subprocess, sys, time
+INTERVAL = int(os.environ.get("INTERVAL", "60"))
+DIR = "/etc/rqcert"
+RELOAD = os.environ.get("RELOAD", "")     # e.g. "systemctl reload nginx"
+
+def log(*a): print(time.strftime("%F %T"), *a, flush=True)
+
+def query():
+    out = subprocess.run(["/usr/local/sbin/rqsys", "query",
+                          json.dumps(["SELECT name, fullchain, privkey FROM cert"])],
+                         capture_output=True, text=True, timeout=15)
+    if out.returncode: raise RuntimeError(out.stderr.strip() or "rqsys failed")
+    r = json.loads(out.stdout)["results"][0]
+    if "error" in r:
+        if "no such table" in r["error"]: return []
+        raise RuntimeError(r["error"])
+    return [dict(zip(r["columns"], v)) for v in r.get("values", [])]
+
+def put(path, text, mode):
+    try:
+        if open(path).read() == text: return False
+    except FileNotFoundError:
+        pass
+    with open(path + ".new", "w") as f: f.write(text)
+    os.chmod(path + ".new", mode)
+    os.rename(path + ".new", path)
+    return True
+
+def once():
+    changed = []
+    for c in query():
+        if "/" in c["name"] or c["name"].startswith("."): continue
+        d = f"{DIR}/{c['name']}"
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        # key first: a new chain must never be paired with an old key on reload
+        a = put(f"{d}/privkey.pem", c["privkey"], 0o600)
+        b = put(f"{d}/fullchain.pem", c["fullchain"], 0o644)
+        if a or b: changed.append(c["name"])
+    if changed:
+        r = subprocess.run(RELOAD, shell=True, capture_output=True, text=True) if RELOAD else None
+        log(f"written {changed}", f"reload: rc={r.returncode} {(r.stdout + r.stderr).strip()}" if r else "")
+
+while True:
+    try: once()
+    except Exception as e: log("skip:", e)
+    if "--once" in sys.argv: break
+    time.sleep(INTERVAL)

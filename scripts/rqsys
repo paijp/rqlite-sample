@@ -1,0 +1,11 @@
+#!/bin/sh
+# rqsys: talk to the system cluster's rqlite (4001 exists only inside its pod).
+# usage: rqsys execute '<json array>' | rqsys query '<json array>'   (root only)
+[ "$(id -u)" = 0 ] || { echo "rqsys: root only" >&2; exit 1; }
+P=$(podman inspect -f '{{.State.Pid}}' rq-sys-db 2>/dev/null) && [ "$P" -gt 0 ] || { echo "rqsys: rq-sys-db not running" >&2; exit 1; }
+case "$1" in
+  execute) path="/db/execute?transaction" ;;
+  query)   path="/db/query?level=weak" ;;
+  *) echo "usage: rqsys execute|query JSON" >&2; exit 2 ;;
+esac
+exec nsenter -t "$P" -n curl -sS -m 5 -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:4001$path"

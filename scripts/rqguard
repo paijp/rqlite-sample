@@ -1,0 +1,58 @@
+#!/bin/sh
+# rqguard (test version): while any app cluster on this host has no leader,
+# answer new and existing connections to the web ports with a TCP RST, except
+# from the cluster's own hosts and the MCP clients. Run as root.
+#
+#   CLUSTERS  app clusters to watch (the system cluster is not one of them)
+#   ALLOW     addresses that are never refused (peers, MCP); required,
+#             e.g. ALLOW="192.0.2.1, 192.0.2.2, 198.51.100.0/24"
+#
+# Fail-open: the block is an nft set element with a 10 s timeout that this
+# loop renews; if rqguard stops, the block expires by itself.
+CLUSTERS=${CLUSTERS:-t1}
+[ -n "$ALLOW" ] || { echo "rqguard: set ALLOW (peer hosts and admin clients)" >&2; exit 2; }
+PORTS=${PORTS:-"80, 443"}
+N=3          # consecutive results needed to change state
+TIMEOUT=10s  # block lifetime without renewal
+
+log() { echo "$(date '+%F %T') $*"; }
+
+nft -f - <<E
+table inet rqguard
+delete table inet rqguard
+table inet rqguard {
+	set allow4 { type ipv4_addr; flags interval; elements = { $ALLOW } }
+	set on { type inet_service; flags timeout; }
+	chain input {
+		type filter hook input priority -10;
+		meta nfproto ipv4 tcp dport @on ip saddr != @allow4 counter reject with tcp reset
+		meta nfproto ipv6 tcp dport @on counter reject with tcp reset
+	}
+}
+E
+
+healthy() { # all clusters have a leader, seen from the local node
+	for c in $CLUSTERS; do
+		p=$(podman inspect -f '{{.State.Pid}}' "rq-$c-db" 2>/dev/null)
+		[ -n "$p" ] && [ "$p" -gt 0 ] || { why="$c: not running"; return 1; }
+		code=$(nsenter -t "$p" -n curl -s -m 1 -o /dev/null -w '%{http_code}' http://127.0.0.1:4001/readyz)
+		[ "$code" = 200 ] || { why="$c: readyz $code"; return 1; }
+	done
+}
+
+blocking=0 good=0 bad=0
+log "start: clusters=[$CLUSTERS] ports=[$PORTS]"
+while :; do
+	if healthy; then good=$((good + 1)) bad=0; else bad=$((bad + 1)) good=0; fi
+	if [ $blocking = 0 ] && [ $bad -ge $N ]; then blocking=1; log "BLOCK ($why)"; fi
+	if [ $blocking = 1 ] && [ $good -ge $N ]; then blocking=0; log "unblock"; fi
+	if [ $blocking = 1 ]; then
+		nft -f - <<E
+destroy element inet rqguard on { $PORTS }
+add element inet rqguard on { $(echo "$PORTS" | sed "s/,/ timeout $TIMEOUT,/g") timeout $TIMEOUT }
+E
+	else
+		nft destroy element inet rqguard on "{ $PORTS }"
+	fi
+	sleep 2
+done

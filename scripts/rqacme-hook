@@ -1,0 +1,69 @@
+#!/usr/bin/python3
+# rqacme-hook: certbot hooks that keep ACME data in the system cluster (test version).
+#   rqacme-hook auth     --manual-auth-hook:    add _acme-challenge TXT, bump the serial,
+#                                               wait until every NS of the zone serves it
+#   rqacme-hook cleanup  --manual-cleanup-hook: remove that TXT, bump the serial
+#   rqacme-hook deploy   --deploy-hook:         store the issued chain and key in table cert
+# Every host's rqcert-export then writes the files; rqzone-export writes the zone.
+import json, os, subprocess, sys, time
+
+def rq(kind, stmts):
+    out = subprocess.run(["/usr/local/sbin/rqsys", kind, json.dumps(stmts)],
+                         capture_output=True, text=True, timeout=15)
+    if out.returncode: sys.exit(f"rqsys: {out.stderr.strip()}")
+    res = json.loads(out.stdout)["results"]
+    for r in res:
+        if "error" in r: sys.exit(f"rqlite: {r['error']}")
+    return [[dict(zip(r.get("columns", []), v)) for v in r.get("values", [])] for r in res]
+
+def zone_of(fqdn):
+    zones = [z["name"] for z in rq("query", [["SELECT name FROM zone"]])[0]]
+    best = max((z for z in zones if fqdn == z or fqdn.endswith("." + z)), key=len, default=None)
+    if not best: sys.exit(f"no zone in the system cluster holds {fqdn}")
+    rel = fqdn[:-len(best)].rstrip(".") or "@"
+    return best, rel
+
+def ns_addrs(zone):
+    """Addresses of the zone's NS hosts, from the cluster itself (glue-style records)."""
+    rows = rq("query", [["SELECT r2.data FROM rr r1 JOIN rr r2 ON r2.zone = r1.zone "
+                         "AND r2.type = 'A' AND (r2.name || '.' || r2.zone || '.') = r1.data "
+                         "WHERE r1.zone = ? AND r1.name = '@' AND r1.type = 'NS'", zone]])[0]
+    return sorted({r["data"] for r in rows})
+
+def main():
+    mode = sys.argv[1]
+    if mode == "deploy":
+        live = os.environ["RENEWED_LINEAGE"]
+        name = os.path.basename(live)
+        chain = open(f"{live}/fullchain.pem").read()
+        key = open(f"{live}/privkey.pem").read()
+        rq("execute", [["CREATE TABLE IF NOT EXISTS cert (name TEXT PRIMARY KEY, "
+                        "fullchain TEXT NOT NULL, privkey TEXT NOT NULL, updated INTEGER)"],
+                       ["INSERT INTO cert(name, fullchain, privkey, updated) VALUES(?, ?, ?, ?) "
+                        "ON CONFLICT(name) DO UPDATE SET fullchain = excluded.fullchain, "
+                        "privkey = excluded.privkey, updated = excluded.updated",
+                        name, chain, key, int(time.time())]])
+        print(f"stored certificate {name} in the system cluster")
+        return
+    domain, token = os.environ["CERTBOT_DOMAIN"], os.environ["CERTBOT_VALIDATION"]
+    zone, rel = zone_of("_acme-challenge." + domain)
+    bump = ["UPDATE zone SET serial = serial + 1 WHERE name = ?", zone]
+    if mode == "cleanup":
+        rq("execute", [["DELETE FROM rr WHERE zone = ? AND name = ? AND type = 'TXT' AND data = ?",
+                        zone, rel, f'"{token}"'], bump])
+        return
+    rq("execute", [["INSERT INTO rr(zone, name, type, ttl, data) VALUES(?, ?, 'TXT', 30, ?)",
+                    zone, rel, f'"{token}"'], bump])
+    addrs = ns_addrs(zone)
+    fqdn = "_acme-challenge." + domain
+    for _ in range(36):                 # up to 3 minutes
+        time.sleep(5)
+        ok = [a for a in addrs if f'"{token}"' in subprocess.run(
+            ["dig", "+norec", "+short", "TXT", fqdn, "@" + a],
+            capture_output=True, text=True).stdout.split()]
+        if len(ok) == len(addrs):
+            print(f"{fqdn}: served by all of {addrs}")
+            return
+    sys.exit(f"{fqdn}: only {ok} of {addrs} serve the token")
+
+main()
