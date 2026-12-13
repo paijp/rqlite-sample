@@ -76,7 +76,7 @@ scripts/    試験用のスクリプト(下表)
 | `scripts/rqzone-export` | sys クラスタの `zone` と `rr` 表から named のゾーンファイルとゾーン一覧を生成(60秒ごと) |
 | `scripts/rqacme-hook` | certbot の DNS-01 用のフック。TXT を sys クラスタに書き、全 NS に反映されるまで待つ。発行した証明書を `cert` 表に保存 |
 | `scripts/rqcert-export` | `cert` 表の証明書を各ホストの `/etc/rqcert/<名前>/` に書き出し、変わったら `RELOAD` を実行 |
-| `scripts/rqpeers-export` | 手書きの `peers.local` と sys クラスタの `peer` 表から、relay の peers を書き出す(30秒ごと) |
+| `scripts/rqpeers-export` | sys クラスタの `peer` 表から、シリアルが新しいときだけ relay の peers を書き出す(30秒ごと) |
 | `scripts/rqpeers` | sys クラスタの `peer` 表を編集する(`list`、`add`、`del`) |
 | `scripts/rqguard` | アプリ用クラスタ(例:t1)が不健全なとき、Web のポートへの新しい接続に RST を返す。クライアント(ブラウザなど)に次の IP を試させるため |
 | `scripts/rstserver.py` | 試験用。接続のいろいろな段階で RST を返すサーバ |
