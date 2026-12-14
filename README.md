@@ -381,6 +381,27 @@ systemctl enable --now rqrelay-helper rqrelay-relay rqlite@sys
    relay は変更を自動で読み直します。
 3. 新しいホストで `JOIN` に既存ノードを書いて起動する(`JOIN=192.0.2.1:4002,192.0.2.2:4002`)。
 
+### vps-mcp(full 版)と同じホストに入れる場合
+
+[vps-mcp](https://github.com/paijp/vps-mcp) の full 版を入れたホスト(Rocky Linux 10、メモリ 450MB)に入れて、既存の2台に参加させました。
+full 版の nginx・BIND・certbot はそのまま使えます。次の点に注意してください。
+
+- **追加で入れるもの**:`dnf install -y podman bind-utils`(Go と certbot は full 版が入れます)。
+- **nginx**:`examples/nginx-rqrelay.conf` を `/etc/nginx/conf.d/` に置くだけで動きます。
+  ただし、ファイル名の順で `rqrelay.conf` が `vps-mcp.conf` より先に読まれ、SNI のない接続の既定のサーバーになります(MCP は SNI 付きなので影響はありません)。
+- **BIND**:`/etc/named.conf` の最後に `include "/etc/named/rqzones.conf";` を足します。
+  full 版の `make …setupdone` をやり直すと `named.conf` が書き直されるので、そのときは足し直してください。
+  sys クラスタで配るゾーンは、full 版のドメインのゾーンとは別の名前にします(同じ名前を両方で持つと named が起動しません)。
+- **certbot**:full 版は `certbot-renew.timer` で自分の証明書を更新しています。このタイマーは止めません。
+  `rqcert-renew` は `--no-autorenew` で発行するので、両者は干渉しません(full 版の証明書の `certbot renew --dry-run` と `rqcert-renew --dry-run` の両方が通りました)。
+- **rqguard は使わないでください**(または `ALLOW` に MCP の接続元を必ず入れる)。
+  rqguard は 443 全体に RST を返すので、MCP の接続も切れます。試験で、t1 を止めると MCP が切れ(接続拒否)、戻すと回復しました。
+  Claude から操作できなくなるのは、まさに直したいときです。
+- **週1回の再起動**(`vps-mcp-reboot.timer`、日曜 4:00 ± 10分):全ホストが同時に再起動すると、数分間過半数が欠けます。
+  ホストごとに `systemctl edit vps-mcp-reboot.timer` で `OnCalendar` をずらしてください(例:1台目は日曜、2台目は月曜)。
+- **メモリ**:sys と t1 の2つのクラスタで、使用 約220MB、full 版が作る swap(約1.2GB)を少し使う程度でした。
+  dnf の実行中は余裕がなくなります。1GB 以上を勧めます。
+
 ### 4. ホストを外す・入れ直す
 
 1. 残るホストのどれかで、そのノードをクラスタから外す:pod 内の `DELETE /remove`、本文 `{"id":"<NODE_ID>"}`。
