@@ -305,7 +305,6 @@ certbot certonly --manual --preferred-challenges dns \
 更新は、certbot の `renew` やそのタイマーではなく、`rqcert-renew.timer` で行います。全ホストで有効にします。
 
 ```sh
-systemctl disable --now certbot-renew.timer   # パッケージが入れるタイマー。使わない
 systemctl enable --now rqcert-renew.timer
 rqcert-renew --dry-run                         # certbot のあるホストで:ステージング環境で試す
 ```
@@ -316,6 +315,7 @@ rqcert-renew --dry-run                         # certbot のあるホストで:�
 - certbot のないホストは何もしません。certbot のあるホストが1台でも動いていれば更新されます。sys クラスタのリーダーがどのホストかには関係ありません。
 - 更新する名前は `cert` 表の証明書から読み、certbot のアカウントもなければその場で作ります。
   そのため、最初に発行したホストを外しても更新は続きます。certbot は、できれば2台以上に入れておきます。
+- `rqcert-renew` は `--no-autorenew` を付けて発行します。OS の `certbot-renew.timer` は止めずにそのままにします(ホスト自身の証明書、たとえば vps-mcp のものを更新しているため)。このタイマーは、`rqcert-renew` の証明書には手を出しません。
 - 期限の近い証明書があると、全ホストで `rqcert-renew.service` が失敗します。更新が止まっていることに気づけます。
 - DNS-01 のフック(`rqacme-hook auth`)は、応答する NS がすべて TXT を返すまで待ちます。止まっていて応答しない NS は待ちません。
 

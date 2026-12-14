@@ -5,7 +5,9 @@
 # the sys cluster, so only one host holds it) and renews; the others skip. A host
 # that stops while holding the lease loses it after LEASE seconds.
 # Nothing depends on one host's /etc/letsencrypt: the names come from the stored
-# certificate, and certbot registers an account on first use.
+# certificate, and certbot registers an account on first use. The certificates are
+# issued with --no-autorenew, so the OS's certbot-renew.timer (which may renew the
+# host's own certificate, e.g. on a vps-mcp host) leaves them alone.
 #   rqcert-renew            renew what expires within RENEW_DAYS (default 30)
 #   rqcert-renew --dry-run  same, against the staging server, for every certificate
 #   rqcert-renew --force    renew every certificate now
@@ -84,7 +86,7 @@ try:
         cmd = ["certbot", "certonly", "--non-interactive", "--agree-tos",
                "--manual", "--preferred-challenges", "dns",
                "--manual-auth-hook", f"{HOOK} auth", "--manual-cleanup-hook", f"{HOOK} cleanup",
-               "--deploy-hook", f"{HOOK} deploy", "--cert-name", c["name"]]
+               "--deploy-hook", f"{HOOK} deploy", "--no-autorenew", "--cert-name", c["name"]]
         cmd += ["--email", os.environ["EMAIL"]] if os.environ.get("EMAIL") else ["--register-unsafely-without-email"]
         cmd += ["--dry-run"] if dry else ["--force-renewal"]
         for n in names: cmd += ["-d", n]
