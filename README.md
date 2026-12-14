@@ -240,7 +240,7 @@ rqlite は pod の中だけで待ち受け、ホストの外にも中にもポ�
 |---|---|---|
 | `rqrelay-helper` | 各 rqlite ポッドの中で 4002 をリレーへ向ける(root) | なし |
 | `rqrelay-relay` | 443 でホスト間をつなぐ(ユーザー rqrelay)。helper を再起動すると一緒に再起動 | `/etc/rqrelay/relay.env`:`SELF=<このホストの IP>`、`LISTEN=127.0.0.1:14080` |
-| `rqguard` | アプリ用クラスタにリーダーがいない間、Web のポートに RST を返す | `/etc/rqguard.env`:`ALLOW="<相手ホストの IP>, <管理用の接続元>"` |
+| `rqguard` | アプリ用クラスタにリーダーがいない間、Web のポートに RST を返す(Claude の MCP の接続元は常に通す。`MCP4`・`MCP6` で変更可) | `/etc/rqguard.env`:`ALLOW="<相手ホストの IP>, <管理用の接続元>"` |
 | `rqzone-export` | sys クラスタからゾーンファイルを書き出す | `/etc/rqlite/rqzone-export.env`(任意) |
 | `rqcert-export` | sys クラスタから証明書を書き出し、変わったら `RELOAD` を実行 | `/etc/rqlite/rqcert-export.env`:`RELOAD="systemctl reload nginx"` |
 | `rqcert-renew`(timer) | 1日2回。certbot のあるホストのうち、リースを取れた1台が、残り30日を切った証明書を更新する。どのホストでも、残り14日を切ると失敗(`systemctl --failed` に出る) | `/etc/rqlite/rqcert-renew.env`(任意):`EMAIL=`、`RENEW_DAYS=30`、`WARN_DAYS=14`、`LEASE=3600` |
@@ -394,9 +394,10 @@ full 版の nginx・BIND・certbot はそのまま使えます。次の点に注
   sys クラスタで配るゾーンは、full 版のドメインのゾーンとは別の名前にします(同じ名前を両方で持つと named が起動しません)。
 - **certbot**:full 版は `certbot-renew.timer` で自分の証明書を更新しています。このタイマーは止めません。
   `rqcert-renew` は `--no-autorenew` で発行するので、両者は干渉しません(full 版の証明書の `certbot renew --dry-run` と `rqcert-renew --dry-run` の両方が通りました)。
-- **rqguard は使わないでください**(または `ALLOW` に MCP の接続元を必ず入れる)。
-  rqguard は 443 全体に RST を返すので、MCP の接続も切れます。試験で、t1 を止めると MCP が切れ(接続拒否)、戻すと回復しました。
-  Claude から操作できなくなるのは、まさに直したいときです。
+- **rqguard と MCP**:rqguard は 443 全体に RST を返しますが、Claude の接続元(Anthropic が公開している範囲、
+  `MCP4=160.79.104.0/21`、`MCP6=2607:6bc0::/48`)は常に通します。ブロック中も MCP は使えます。
+  試験:試験用の接続元を `MCP4` に入れると、ブロック中も MCP に接続できました。既定の範囲では、範囲外からの接続は切れ、戻すと回復しました。
+  公開範囲が変わったら `/etc/rqguard.env` の `MCP4`・`MCP6` で上書きします。
 - **週1回の再起動**(`vps-mcp-reboot.timer`、日曜 4:00 ± 10分):全ホストが同時に再起動すると、数分間過半数が欠けます。
   ホストごとに `systemctl edit vps-mcp-reboot.timer` で `OnCalendar` をずらしてください(例:1台目は日曜、2台目は月曜)。
 - **メモリ**:sys と t1 の2つのクラスタで、使用 約220MB、full 版が作る swap(約1.2GB)を少し使う程度でした。
@@ -424,6 +425,8 @@ full 版の nginx・BIND・certbot はそのまま使えます。次の点に注
   クライアントは、止まったホストに当たると、別のアドレスを試すか(ブラウザ)、送り直します(デバイスのサンプル)。
   SORACOM Beam は止まったホストに当たっても別のアドレスを試さず、502 を返します。どちらの場合も、外せば、そもそも当たらなくなります。
   自動で外すなら、外す判断を1か所(sys クラスタのリーダーなど)で行い、過半数が残る範囲に限るなど、誤って全部を外さない仕組みが必要です。
+- **ホストが壊れたとき**:まずそのホストを `rr` の `app` から外し(ラウンドロビンから外す)、次に ssh でそのホストの rqguard を止めて、MCP で入って直します。
+  ネットワークの分断なら MCP も ssh も届かない可能性が高く、最後の手段は ssh です。
 - **バックアップ**:投票しない(non-voter)ノードを参加させ、そこでバックアップを取る想定です。投票しないので、止まっても過半数に影響しません。
 - **証明書の秘密鍵がデータベースに入っている**:`cert` 表には Web の証明書の秘密鍵が入っています。
   sys クラスタの全ノードとそのバックアップに鍵があることになります。
