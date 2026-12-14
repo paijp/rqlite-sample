@@ -9,10 +9,13 @@
  * over the servers.  A device stays on its slot while powered (no periodic
  * return, so an outage does not make all devices come back at once).
  *
- * Idempotency: each beat is "<type> <imei> <payload>".  type is 0 for the
- * first request after boot, then 1 and 2 alternate on each success.  A beat
- * that got no 2xx is resent unchanged (same type, same payload), so the
- * server (wiorec) can tell a retry from a new record.
+ * Idempotency: the server keeps a value per device that only grows.  A
+ * record is sent as "<value> <imei> <payload>"; the server writes it only if
+ * the value is the current one, and answers with the next value.  The same
+ * value again is a resend (answered as before, not written).  Value 0 is a
+ * "hello" with no data: the server only reads and returns the current value,
+ * so a repeated or late hello changes nothing.  After a 409 (stale value)
+ * the device says hello again ("resync") and resends the same payload.
  *   beat <s>     send a beat every s seconds (0 stops); "beat now" sends one
  *   tmo <s>      wait at most s seconds for a reply (default 5)
  *
@@ -317,9 +320,10 @@ static bool run(char *line)
 #define BEAT_SLOTS	3
 static unsigned long beatEvery = 60000, beatLast, beatSeq;
 static int beatSlot, beatHome = -1;
-static int recType;		/* 0 after boot, then 1, 2, 1, ... */
-static char imei[24], pend[96];
-static bool pending;		/* pend was not acknowledged yet: resend it */
+static unsigned long ctr;	/* value from the server; 0: ask for it */
+static const char *helloWhy = "boot";
+static char imei[24], payload[64];
+static bool pending;		/* payload not acknowledged yet: resend it */
 
 static void beatSetHome()
 {
@@ -335,11 +339,39 @@ static void beatSetHome()
 	out("beat: imei %s, home slot s%d\n", imei, beatHome);
 }
 
+/*
+ * Send body through the slots, starting with the current one.  2xx and 409
+ * are answers from the application; anything else moves to the next slot.
+ * Returns the status (-1: no answer anywhere), reply in rb.
+ */
+static int send(const char *body, char *rb, int rbn)
+{
+	char url[64];
+	int i, s, n, st = -1;
+	unsigned long t1;
+
+	for (i = 0; i < BEAT_SLOTS; i++) {
+		s = (beatSlot + i) % BEAT_SLOTS;
+		snprintf(url, sizeof(url), BEAT_BASE "%d", s);
+		t1 = millis();
+		n = Ota.request("POST", url, body, strlen(body), rb, rbn, &st);
+		if (n >= 0 && ((st >= 200 && st < 300) || st == 409)) {
+			while (n > 0 && (rb[n - 1] == '\n' || rb[n - 1] == '\r'))
+				n--;
+			rb[n < 0 ? 0 : n] = 0;
+			out("  s%d %d %lu ms: %s -> %s\n", s, st, millis() - t1, body, rb);
+			beatSlot = s;
+			return st;
+		}
+		out("  s%d status %d after %lu ms: %s\n", s, st, millis() - t1, body);
+	}
+	return -1;
+}
+
 static void beat()
 {
-	char url[96], rb[128];
-	int i, s, n, st;
-	unsigned long t0, t1;
+	char body[128], rb[128];
+	int st, round;
 
 	if (beatHome < 0)
 		beatSetHome();
@@ -347,30 +379,34 @@ static void beat()
 		return;
 	if (!pending) {
 		beatSeq++;
-		snprintf(pend, sizeof(pend), "%d %s beat%lu", recType, imei, beatSeq);
+		snprintf(payload, sizeof(payload), "beat%lu", beatSeq);
 		pending = true;
-	} else {
-		out("beat: resend \"%s\"\n", pend);
 	}
-	t0 = millis();
-	for (i = 0; i < BEAT_SLOTS; i++) {
-		s = (beatSlot + i) % BEAT_SLOTS;
-		snprintf(url, sizeof(url), BEAT_BASE "%d", s);
-		t1 = millis();
-		n = Ota.request("POST", url, pend, strlen(pend), rb, sizeof(rb), &st);
-		if (n >= 0 && st >= 200 && st < 300) {
-			while (n > 0 && (rb[n - 1] == '\n' || rb[n - 1] == '\r'))
-				rb[--n] = 0;
-			out("beat %lu: type %d s%d %d %lu ms, total %lu ms, tries %d: %s\n",
-				beatSeq, recType, s, st, millis() - t1, millis() - t0, i + 1, rb);
-			beatSlot = s;
+	for (round = 0; round < 2; round++) {
+		if (ctr == 0) {
+			/* hello: no data, the server only reads (repeating it is harmless) */
+			snprintf(body, sizeof(body), "0 %s %s", imei, helloWhy);
+			if (send(body, rb, sizeof(rb)) / 100 != 2)
+				break;
+			ctr = strtoul(rb, NULL, 10);
+			if (ctr == 0)
+				break;
+		}
+		snprintf(body, sizeof(body), "%lu %s %s", ctr, imei, payload);
+		st = send(body, rb, sizeof(rb));
+		if (st / 100 == 2) {
+			ctr = strtoul(rb, NULL, 10);	/* "<next value> ok <record>" */
 			pending = false;
-			recType = recType == 1 ? 2 : 1;
+			out("beat %lu: done\n", beatSeq);
 			return;
 		}
-		out("beat %lu: type %d s%d status %d after %lu ms, next\n", beatSeq, recType, s, st, millis() - t1);
+		if (st != 409)
+			break;
+		/* not written: our value is stale (another device, a restored db) */
+		ctr = 0;
+		helloWhy = "resync";
 	}
-	out("beat %lu: all %d slots failed, %lu ms\n", beatSeq, BEAT_SLOTS, millis() - t0);
+	out("beat %lu: not sent, will resend\n", beatSeq);
 }
 
 static void beatStep()

@@ -2,23 +2,23 @@
 # wiorec: sample endpoint for devices (Wio LTE through SORACOM Beam).
 # Writes each record into an app cluster (t1) and makes retries harmless.
 #
-# Request:  POST /   body "<type> <imei> <payload>"
-#   type 0: first request after the device booted (always treated as new)
-#   type 1, 2: alternate on each success; a failed request is resent with
-#              the same type (and the same body)
-# Server: if type is 1 or 2 and equals the device's last type, the request is
-# a retry: nothing is written and the last response is returned again.
-# A type 0 sent twice (device rebooted after the server had written, before
-# it saw the reply) is written twice; see README.
+# Request:  POST /   body "<value> <imei> <payload>"
+# The server keeps, per device, a value that only grows (wio_dev.cur).
+#   value 0: "hello" (payload: boot or resync).  Nothing is written: the
+#            reply is "<current value> hello", so a repeated or late hello
+#            changes nothing.  A device that was never written gets 1.
+#   value = current: new record.  In one transaction the record is written
+#            and the value goes up by one; reply "<next value> ok <record id>".
+#   value = current - 1 and the same payload: a resend of the last record:
+#            the last reply again (a different payload: 409).
+#   anything else: 409, nothing written (a late request, or another device
+#            using the same IMEI).  The device then says hello ("resync").
+# Two servers getting the same request at once: the transaction lets only
+# one of them write; the other sees a resend.
 # The IMEI comes from Beam's X-Soracom-Imei header when Beam adds it,
-# otherwise from the body.
+# otherwise from the body.  This orders retries and late requests; it does
+# not authenticate the device (use Beam's signature, or a shared key).
 #
-# A request is not written once DEADLINE seconds (default 3, less than the
-# device's timeout) have passed since it arrived: the device has given up on
-# it and will resend it, possibly to another server, and a late write could
-# land after newer requests (the type would then match the wrong one).
-#
-# Response: 200 "ok <record id>"; GET / answers "hello from NAME".
 #   SOCK   unix socket to listen on (nginx: proxy_pass http://unix:SOCK:)
 #   CLUSTER app cluster (t1)   NAME  shown in replies
 #   FAULT  test only: a file whose first word makes the next requests fail:
@@ -30,10 +30,7 @@ SOCK = os.environ.get("SOCK", "/run/wiorec/wiorec.sock")
 CLUSTER = os.environ.get("CLUSTER", "t1")
 NAME = os.environ.get("NAME", os.uname().nodename)
 FAULT = os.environ.get("FAULT", "")
-DEADLINE = float(os.environ.get("DEADLINE", "3"))
 
-class Late(Exception):
-    pass
 
 def rq(path, stmts):
     pid = subprocess.run(["podman", "inspect", "-f", "{{.State.Pid}}", "rq-%s-db" % CLUSTER],
@@ -49,24 +46,31 @@ def rq(path, stmts):
             raise RuntimeError(x["error"])
     return res
 
-INIT = ["CREATE TABLE IF NOT EXISTS wio_dev (imei TEXT PRIMARY KEY, last_type INTEGER, last_resp TEXT)",
-        "CREATE TABLE IF NOT EXISTS wio_rec (id INTEGER PRIMARY KEY, imei TEXT, type INTEGER, payload TEXT, ts INTEGER)"]
+INIT = ["CREATE TABLE IF NOT EXISTS wio_dev (imei TEXT PRIMARY KEY, cur INTEGER NOT NULL, last_resp TEXT, last_payload TEXT)",
+        "CREATE TABLE IF NOT EXISTS wio_rec (id INTEGER PRIMARY KEY AUTOINCREMENT, imei TEXT, ctr INTEGER, payload TEXT, ts INTEGER)"]
 
-def handle(typ, imei, payload, t0):
-    """returns (response, retry?)"""
-    if typ in (1, 2):
-        v = rq("/db/query?level=strong", [["SELECT last_type, last_resp FROM wio_dev WHERE imei = ?", imei]])
-        rows = v[0].get("values") or []
-        if rows and rows[0][0] == typ:
-            return rows[0][1], True
-    if time.monotonic() - t0 > DEADLINE:
-        raise Late()
-    rq("/db/execute?transaction", [
-        ["INSERT INTO wio_rec (imei, type, payload, ts) VALUES (?, ?, ?, ?)", imei, typ, payload, int(time.time())],
-        ["INSERT OR REPLACE INTO wio_dev (imei, last_type, last_resp) "
-         "SELECT ?, ?, 'ok ' || max(id) FROM wio_rec WHERE imei = ?", imei, typ, imei]])
-    v = rq("/db/query?level=strong", [["SELECT last_resp FROM wio_dev WHERE imei = ?", imei]])
-    return v[0]["values"][0][0], False
+def current(imei):
+    v = rq("/db/query?level=strong", [["SELECT cur, last_resp, last_payload FROM wio_dev WHERE imei = ?", imei]])
+    rows = v[0].get("values") or []
+    return tuple(rows[0]) if rows else (1, None, None)
+
+def handle(val, imei, payload):
+    """returns (code, reply, kind)"""
+    if val == 0:
+        return 200, "%d hello" % current(imei)[0], "hello " + payload
+    r = rq("/db/execute?transaction", [
+        ["INSERT INTO wio_dev (imei, cur) SELECT ?, 1 WHERE ? = 1 "
+         "AND NOT EXISTS (SELECT 1 FROM wio_dev WHERE imei = ?)", imei, val, imei],
+        ["INSERT INTO wio_rec (imei, ctr, payload, ts) SELECT ?, ?, ?, ? "
+         "WHERE EXISTS (SELECT 1 FROM wio_dev WHERE imei = ? AND cur = ?)", imei, val, payload, int(time.time()), imei, val],
+        ["UPDATE wio_dev SET cur = cur + 1, last_payload = ?, last_resp = (cur + 1) || ' ok ' || "
+         "(SELECT max(id) FROM wio_rec WHERE imei = ?) WHERE imei = ? AND cur = ?", payload, imei, imei, val]])
+    if r[2].get("rows_affected") == 1:
+        return 200, current(imei)[1], "new"
+    cur, last, lastp = current(imei)
+    if val == cur - 1 and last and lastp == payload:
+        return 200, last, "resend"
+    return 409, "%d stale" % cur, "stale (current %d)" % cur
 
 def fault():
     try:
@@ -89,34 +93,31 @@ class H(http.server.BaseHTTPRequestHandler):
         t0 = time.monotonic()
         body = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096)).decode("ascii", "replace")
         f = body.split(" ", 2)
-        if len(f) < 2 or f[0] not in ("0", "1", "2"):
+        if len(f) < 2 or not f[0].isdigit():
             return self.reply(400, "bad request")
-        typ = int(f[0])
+        val = int(f[0])
         imei = self.headers.get("X-Soracom-Imei") or f[1]
         payload = f[2] if len(f) > 2 else ""
         flt = fault()
         if flt[:1] == ["drop"]:
-            log("fault drop", typ, imei, payload)
+            log("fault drop", val, imei, payload)
             self.close_connection = True
             return
         if flt[:1] == ["500"]:
-            log("fault 500", typ, imei, payload)
+            log("fault 500", val, imei, payload)
             return self.reply(500, "fault")
         if flt[:1] == ["slow"]:
             time.sleep(int(flt[1]) if len(flt) > 1 else 30)
         try:
-            resp, retry = handle(typ, imei, payload, t0)
-        except Late:
-            log("late %.1f s, not written" % (time.monotonic() - t0), typ, imei, payload)
-            return self.reply(503, "late")
+            code, resp, kind = handle(val, imei, payload)
         except Exception as e:
-            log("error %s" % e, typ, imei, payload)
+            log("error %s" % e, val, imei, payload)
             return self.reply(503, "unavailable")
-        log("retry" if retry else "new", typ, imei, payload, resp)
+        log(kind, val, imei, payload, "->", code, resp)
         if flt[:1] == ["500after"]:
-            log("fault 500after", typ, imei, payload)
+            log("fault 500after", val, imei, payload)
             return self.reply(500, "fault")
-        self.reply(200, resp + " (" + NAME + ")")
+        self.reply(code, resp)
     def handle_one_request(self):
         try:
             super().handle_one_request()
