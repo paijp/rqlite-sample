@@ -18,6 +18,8 @@ a **per-host public key (Ed25519)**.
 - The only open port is 443, the same as the web. 4002 is not exposed, so the firewall gets no new holes.
 - No CA is involved. Each host makes its own key and keeps a list of the other hosts'
   "IP and public key" (`/etc/rqrelay/peers`). Hosts not on the list cannot connect.
+  This works like ssh's `authorized_keys` (and `known_hosts`): each side trusts exactly the keys
+  listed for it, in both directions, with no CA in between.
 - rqlite itself is unmodified. From rqlite's point of view it just connects to the peer's `IP:4002`.
 
 ### How it works
