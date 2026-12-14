@@ -1,0 +1,13 @@
+[Unit]
+Description=wiorec: sample device endpoint (writes to an app cluster)
+After=network-online.target rqlite@t1.service
+
+[Service]
+# /etc/wiorec.env: SOCK=/run/wiorec/wiorec.sock  CLUSTER=t1  NAME=host1
+EnvironmentFile=-/etc/wiorec.env
+ExecStart=/usr/local/sbin/wiorec
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

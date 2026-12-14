@@ -80,6 +80,7 @@ scripts/    試験用のスクリプト(下表)
 | `scripts/rqpeers-export` | (選択、既定は無効)sys クラスタの `peer` 表から、シリアルが新しいときだけ relay の peers を書き出す(30秒ごと) |
 | `scripts/rqpeers` | sys クラスタの `peer` 表を編集する(`list`、`add`、`del`) |
 | `scripts/rqguard` | アプリ用クラスタ(例:t1)が不健全なとき、Web のポートへの新しい接続に RST を返す。クライアント(ブラウザなど)に次の IP を試させるため |
+| `wiolte/` | Wio LTE から SORACOM Beam 経由で t1 に書き込むサンプル(デバイスのスケッチとサーバ側の受け口)。`wiolte/README.md` 参照 |
 | `scripts/rstserver.py` | 試験用。接続のいろいろな段階で RST を返すサーバ |
 
 ## インターフェース(rqlite のノード1つあたり)
@@ -321,7 +322,6 @@ systemctl enable --now rqrelay-helper rqrelay-relay rqlite@sys
 ## まだ入っていないもの
 
 - Web コンテナ(nginx)の設定例、証明書の再読み込みスクリプト
-- デバイス側のサンプル(Wio LTE)
 - バックアップ(投票しない non-voter ノードを参加させて、そこでバックアップを取る想定)
 - 試験用の値(IP、ドメイン)を置き換え用の値に分けること
 
