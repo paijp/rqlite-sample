@@ -1,268 +1,269 @@
 # rqlite-web-dns-on-vps
 
-rqlite を複数の VPS で冗長化し、1台から始めて台数を増やせる構成のサンプルです。
-各ホストには、アプリ(DNS ラウンドロビン)、権威 DNS、rqlite が同居します。
-1台のホストに複数のアプリと複数のクラスタを置けます。
+A sample setup that makes rqlite redundant across several VPSes, starting from a single
+host and adding hosts later. Each host runs the app (behind DNS round robin), an
+authoritative DNS server and rqlite. One host can carry several apps and several clusters.
 
-> **現状**:3台の VPS で試験した構成です。起動はすべて systemd で自動化しています。
-> 例の値は、IP が `192.0.2.x`(文書用のアドレス)、ドメインが `example.org`、ホスト名が `host1`〜`host3` です。
-> 自分の値に置き換えて使ってください。スクリプトには `(test version)` と書いたものがあります。
-> 実際に運用する前に、自分の環境で試験してください。
+> **Status**: this setup was tested on 3 VPSes. Everything starts through systemd.
+> Example values: IPs are `192.0.2.x` (documentation addresses), the domain is `example.org`,
+> the hosts are `host1`–`host3`. Replace them with your own. Some scripts are marked
+> `(test version)`. Test in your own environment before running it in production.
 
-## 特徴:ノード間通信(4002)を 443 で受け、公開鍵で相手を確認する
+## Main idea: carry node-to-node traffic (4002) over 443, check peers by public key
 
-rqlite のノード間通信(raft、tcp/4002)を、ホストの外には 4002 として出しません。
-各ホストの Web と同じ **443 番ポート**で受け、**ホストごとの公開鍵(Ed25519)**で相手を確認します。
+rqlite's node-to-node traffic (raft, tcp/4002) never leaves the host as port 4002.
+It is received on **port 443**, the same port as the web, and each side is checked by
+a **per-host public key (Ed25519)**.
 
-- 開けるポートは Web と同じ 443 だけです。4002 を外に公開しないので、ファイアウォールの穴を増やしません。
-- 相手の確認に CA(証明書の発行機関)を使いません。各ホストは自分の鍵を作り、
-  相手ホストの「IP と公開鍵」の一覧(`/etc/rqrelay/peers`)を持ちます。一覧にない相手とはつながりません。
-- rqlite 自体は無改造です。rqlite から見ると、普通に相手の `IP:4002` へ接続しているだけです。
+- The only open port is 443, the same as the web. 4002 is not exposed, so the firewall gets no new holes.
+- No CA is involved. Each host makes its own key and keeps a list of the other hosts'
+  "IP and public key" (`/etc/rqrelay/peers`). Hosts not on the list cannot connect.
+- rqlite itself is unmodified. From rqlite's point of view it just connects to the peer's `IP:4002`.
 
-### 仕組み
+### How it works
 
 ```
- ホストA                                                  ホストB
+ host A                                                   host B
 ┌───────────────────────────────┐                ┌───────────────────────────────┐
-│ pod(ネットワークなし)          │                │ pod(ネットワークなし)          │
-│  rqlite ─→ B:4002 へ接続       │                │  rqlite 127.0.0.1:4002         │
-│     │ nft で 127.0.0.1:14002 へ│                │     ↑                           │
-│     ↓                          │                │     │ helper が pod 内で接続   │
-│  14002(helper が作った待ち受け)│                │                                 │
+│ pod (no network)              │                │ pod (no network)              │
+│  rqlite ─→ connects to B:4002 │                │  rqlite 127.0.0.1:4002        │
+│     │ nft to 127.0.0.1:14002   │                │     ↑                         │
+│     ↓                          │                │     │ helper connects in pod  │
+│  14002 (listener from helper)  │                │                               │
 └─────┼─────────────────────────┘                └─────┼─────────────────────────┘
-      │ 待ち受けは unix ソケットで relay に渡してある        │ 接続は unix ソケットで relay に渡される
-   relay(一般ユーザー) ── TLS(443)・公開鍵を確認 ──→ nginx(443)→ relay(127.0.0.1:14080)
+      │ listener handed to relay over a unix socket      │ connection handed to relay over a unix socket
+   relay (normal user) ── TLS (443), key checked ──→ nginx (443) → relay (127.0.0.1:14080)
 ```
 
-1. **pod**:rqlite はネットワークなし(`--network none`)の pod で動きます。ホストのネットワークには直接出られません。
-2. **helper(root)**:pod ごとに、pod の中へ次のものを用意します。
-   - 外への tcp/4002 を pod 内の 127.0.0.1:14002 へ転送する nft ルールと経路
-   - 14002 の待ち受けソケット
-   作った待ち受けは、unix ソケット(`/run/rqrelay/helper.sock`)でファイル記述子として relay に渡します。
-   相手側では、relay の依頼で pod 内の 127.0.0.1:4002 へ接続し、その接続を relay に渡します。
-   helper は通信の中身には触れません。
-3. **relay(一般ユーザー)**:受け取った接続の元の宛先(`SO_ORIGINAL_DST`)から相手ホストの IP を知り、
-   その IP の 443 へ TLS で接続します。
-   - 自分の鍵の自己署名証明書をクライアント証明書として出します。
-   - 相手のサーバ証明書の公開鍵が、一覧にあるその IP の公開鍵と一致するかを確かめます。
-   - `GET /rqrelay/<クラスタ名>` と HTTP Upgrade で、相手の relay につなぐよう依頼します。
-4. **相手の nginx(443)**:TLS を終端し、クライアント証明書(CA の検証なし)と送信元アドレスを
-   ヘッダ(`X-Rqrelay-Cert`、`X-Rqrelay-Addr`)に入れて、127.0.0.1:14080 の relay に渡します。
-5. **相手の relay**:送信元 IP に対応する公開鍵と、クライアント証明書の公開鍵が一致したときだけ
-   接続を受け入れ、helper 経由で pod 内の 4002 につなぎます。
+1. **pod**: rqlite runs in a pod without a network (`--network none`). It cannot reach the host's network directly.
+2. **helper (root)**: for each pod, it sets up inside the pod:
+   - an nft rule and a route that send outgoing tcp/4002 to 127.0.0.1:14002 inside the pod
+   - a listening socket on 14002
+   The listener is handed to the relay as a file descriptor over a unix socket (`/run/rqrelay/helper.sock`).
+   On the receiving side, at the relay's request, it connects to 127.0.0.1:4002 inside the pod and hands that connection to the relay.
+   The helper never touches the data.
+3. **relay (normal user)**: from the original destination of each connection (`SO_ORIGINAL_DST`) it learns
+   the peer's IP and connects to that IP's 443 with TLS.
+   - It presents a self-signed certificate of its own key as the client certificate.
+   - It checks that the public key of the peer's server certificate matches the key listed for that IP.
+   - With `GET /rqrelay/<cluster>` and HTTP Upgrade, it asks the peer to connect it to the peer's relay.
+4. **the peer's nginx (443)**: terminates TLS and passes the client certificate (not CA-verified) and the
+   source address in headers (`X-Rqrelay-Cert`, `X-Rqrelay-Addr`) to the relay on 127.0.0.1:14080.
+5. **the peer's relay**: accepts the connection only when the client certificate's key matches the key
+   listed for the source IP, then connects it to 4002 inside the pod through the helper.
 
-443 は Web と共用です。nginx は TLS の SNI(既定は `rqrelay`)で、relay 宛ての接続と Web 宛ての接続を振り分けます。
+443 is shared with the web. nginx tells relay traffic from web traffic by the TLS SNI (default `rqrelay`).
 
-### 外部に依存せずに正しい状態へ戻る
+### Recovers without depending on anything outside
 
-rqlite 同士の通信に使う鍵と証明書は、外部の CA(Let's Encrypt など)に依存しません。
-各ホストが自分で作った鍵を、相手ホストの「IP と公開鍵」の一覧で確かめるだけです。
+The keys and certificates used between rqlite nodes do not depend on an outside CA (Let's Encrypt etc.).
+Each host only checks the keys it made against the "IP and public key" list.
 
-そのため、DNS のゾーンファイルや Web 用の証明書は rqlite(sys クラスタ)で配っていますが、
-rqlite 同士の同期そのものは、それらに依存しません。
-DNS が引けなくても、Web 用の証明書が期限切れでも、**ホスト間で IP アドレスさえ通れば**
-rqlite は同期し、そこから配られるゾーンファイルや証明書も正しい状態に戻ります。
+So although DNS zones and the web certificates are distributed through rqlite (the sys cluster),
+rqlite's own replication does not depend on them. Even if DNS does not resolve or the web
+certificate has expired, **as long as IP traffic flows between the hosts** rqlite replicates,
+and the zones and certificates it distributes return to the correct state.
 
-## 構成
+## Layout
 
 ```
-rqrelay/    ホスト間で rqlite の raft 通信(4002)を運ぶ Go のプログラム(標準ライブラリのみ)
-systemd/    systemd のユニット(rqlite はクラスタごとに rqlite@<クラスタ名>)
-scripts/    DNS・証明書・peers・rqguard などのスクリプト(下表)
-examples/   nginx と各設定ファイルの例
-wiolte/     デバイスのサンプル(Wio LTE、SORACOM Beam 経由)
-c20rec/     デバイスのサンプル(共有鍵の暗号、平文の HTTP)
+rqrelay/    Go program that carries rqlite's raft traffic (4002) between hosts (standard library only)
+systemd/    systemd units (rqlite is rqlite@<cluster>, one per cluster)
+scripts/    DNS, certificate, peers and rqguard scripts (see the table)
+examples/   nginx and configuration file examples
+wiolte/     device sample (Wio LTE, through SORACOM Beam)
+c20rec/     device sample (shared-key encryption over plain HTTP)
 ```
 
-| ファイル | 役割 |
+| File | Role |
 |---|---|
-| `rqrelay/` | `helper`(root)と `relay`(一般ユーザー)の2プロセス。下の「インターフェース」参照 |
-| `scripts/mkpod.sh` | rqlite のノード1つを、ネットワークなし(`--network none`)の pod で起動 |
-| `scripts/rqsys` | ホストの root から sys クラスタの HTTP API(pod 内の 4001)を呼ぶ |
-| `scripts/rqzone-export` | sys クラスタの `zone` と `rr` 表から named のゾーンファイルとゾーン一覧を生成(60秒ごと) |
-| `scripts/rqacme-hook` | certbot の DNS-01 用のフック。TXT を sys クラスタに書き、全 NS に反映されるまで待つ。発行した証明書を `cert` 表に保存 |
-| `scripts/rqcert-renew` | 期限の近い証明書を、certbot のあるホストのどれか1台が更新する(sys クラスタのリースで1台に絞る。どのホストの `/etc/letsencrypt` にも頼らない) |
-| `scripts/rqcert-export` | `cert` 表の証明書を各ホストの `/etc/rqcert/<名前>/` に書き出し、変わったら `RELOAD` を実行 |
-| `scripts/rqpeers-export` | (選択、既定は無効)sys クラスタの `peer` 表から、シリアルが新しいときだけ relay の peers を書き出す(30秒ごと) |
-| `scripts/rqpeers` | sys クラスタの `peer` 表を編集する(`list`、`add`、`del`) |
-| `scripts/rqguard` | アプリ用クラスタ(例:t1)が不健全なとき、Web のポートへの新しい接続に RST を返す。クライアント(ブラウザなど)に次の IP を試させるため |
-| `wiolte/` | Wio LTE から SORACOM Beam 経由で t1 に書き込むサンプル(デバイスのスケッチとサーバ側の受け口)。`wiolte/README.md` 参照 |
-| `c20rec/` | TLS を使えないデバイス(PIC32MX と WROOM-02)から、共有鍵の暗号で t1 に書き込むサンプル(サーバ側の受け口)。`c20rec/README.md` 参照 |
-| `examples/` | nginx の設定例(`nginx-rqrelay.conf`、`nginx-app.conf`)と、各設定ファイルの例(`env-files.txt`) |
-| `scripts/rstserver.py` | 試験用。接続のいろいろな段階で RST を返すサーバ |
+| `rqrelay/` | Two processes, `helper` (root) and `relay` (normal user). See "Interfaces" below |
+| `scripts/mkpod.sh` | Starts one rqlite node in a pod without a network (`--network none`) |
+| `scripts/rqsys` | Calls the sys cluster's HTTP API (4001 inside the pod) as root on the host |
+| `scripts/rqzone-export` | Generates named zone files and a zone list from the sys cluster's `zone` and `rr` tables (every 60 s) |
+| `scripts/rqacme-hook` | certbot DNS-01 hooks. Writes the TXT to the sys cluster and waits until the name servers serve it. Stores the issued certificate in table `cert` |
+| `scripts/rqcert-renew` | Renews certificates close to expiry on one host that has certbot (one host is chosen by a lease in the sys cluster; does not depend on any host's `/etc/letsencrypt`) |
+| `scripts/rqcert-export` | Writes the certificates in table `cert` to `/etc/rqcert/<name>/` on each host and runs `RELOAD` when they change |
+| `scripts/rqpeers-export` | (optional, off by default) Writes the relay's peers from the sys cluster's `peer` table, only when its serial is newer (every 30 s) |
+| `scripts/rqpeers` | Edits the sys cluster's `peer` table (`list`, `add`, `del`) |
+| `scripts/rqguard` | While an app cluster (e.g. t1) is unhealthy, answers new connections to the web ports with RST, so that clients (browsers etc.) try the next IP |
+| `wiolte/` | Sample that writes to t1 from a Wio LTE through SORACOM Beam (device sketch and server side). See `wiolte/README.md` |
+| `c20rec/` | Sample that writes to t1 from devices that cannot use TLS (PIC32MX and WROOM-02) with shared-key encryption (server side). See `c20rec/README.md` |
+| `examples/` | nginx configuration examples (`nginx-rqrelay.conf`, `nginx-app.conf`) and examples of each configuration file (`env-files.txt`) |
+| `scripts/rstserver.py` | For tests. A server that sends RST at various stages of a connection |
 
-## インターフェース(rqlite のノード1つあたり)
+## Interfaces (per rqlite node)
 
-rqlite は pod の中だけで待ち受け、ホストの外にも中にもポートを公開しません。
+rqlite listens only inside its pod and publishes no port, neither outside nor on the host.
 
-| ポートやソケット | 場所 | 使う人 |
+| Port or socket | Where | Used by |
 |---|---|---|
-| 4001(HTTP API) | pod 内の 127.0.0.1 | ホストの root が `nsenter` で pod に入って使う(`rqsys` など) |
-| 4002(raft) | pod 内の 127.0.0.1(広告するアドレスは `<ホストの外向き IP>:4002`) | rqlite 同士 |
-| 14002 | pod 内 | pod 内から外への tcp/4002 を nft でここへ転送する。helper が待ち受けを作り、relay に渡す |
-| `/run/rqrelay/helper.sock` | ホスト(unix ソケット) | helper と relay の連絡用。待ち受けや接続のファイル記述子を受け渡す。データは流れない |
-| 443 | ホストの nginx | relay 同士の通信路。TLS の後に HTTP Upgrade。相手はホストごとの Ed25519 鍵(CA なしで固定)と送信元 IP で確認 |
-| 127.0.0.1:14080 | ホスト | nginx から relay への受け渡し口(平文の HTTP)。nginx 以外から届かないようにすること |
+| 4001 (HTTP API) | 127.0.0.1 inside the pod | root on the host, entering the pod with `nsenter` (`rqsys` etc.) |
+| 4002 (raft) | 127.0.0.1 inside the pod (advertised as `<host's public IP>:4002`) | rqlite nodes |
+| 14002 | inside the pod | outgoing tcp/4002 from the pod is sent here by nft. The helper makes the listener and hands it to the relay |
+| `/run/rqrelay/helper.sock` | host (unix socket) | between helper and relay. Passes file descriptors of listeners and connections; no data flows through it |
+| 443 | the host's nginx | the path between relays. HTTP Upgrade after TLS. Peers are checked by per-host Ed25519 key (pinned, no CA) and source IP |
+| 127.0.0.1:14080 | host | handover from nginx to the relay (plain HTTP). Must not be reachable from anything but nginx |
 
-通信の流れ:
+Traffic:
 
 ```
-ノード間:  pod内 rqlite ─(4002宛を nft で 14002 へ)→ relay ─443/TLS→ 相手の nginx → 相手の relay
-           → helper 経由で相手 pod 内の 127.0.0.1:4002
-ホストから: root ─nsenter→ pod内 127.0.0.1:4001
+between nodes:  rqlite in pod ─(4002 sent to 14002 by nft)→ relay ─443/TLS→ peer's nginx → peer's relay
+                → through the helper to 127.0.0.1:4002 in the peer's pod
+from the host:  root ─nsenter→ 127.0.0.1:4001 in the pod
 ```
 
-## クラスタの使い分け
+## Clusters
 
-| クラスタ | 用途 |
+| Cluster | Use |
 |---|---|
-| sys | DNS のゾーン(`zone`、`rr`)と証明書(`cert`)。全ホストが参加 |
-| アプリ用(例:t1) | アプリのデータ。rqguard がこのクラスタの状態を見る |
+| sys | DNS zones (`zone`, `rr`) and certificates (`cert`). Every host joins |
+| app (e.g. t1) | App data. rqguard watches this cluster |
 
-### 複数のクラスタがある場合の動作
+### With several clusters
 
-1台のホストに、複数のクラスタのノードを置けます(試験では sys、t1、demo の3つ)。
+One host can carry nodes of several clusters (sys, t1 and demo in the tests).
 
-- **ポッドはクラスタごとに分かれる**:各クラスタのノードは、それぞれ別のポッド(`rq-<クラスタ名>`)で動きます。
-  どのポッドの中でも rqlite は 4001 と 4002 で待ち受けますが、ネットワークの名前空間が別なので、ポート番号はぶつかりません。
-- **rqrelay はホストに1組だけ**:helper と relay は全クラスタで共用です。helper は `rqcluster=<クラスタ名>` のラベルが付いたポッドを2秒ごとに探し、
-  見つかったポッドの中に転送の設定を入れます。そのため、クラスタを足すときに rqrelay を設定し直す必要はありません。
-- **unix ソケットは全クラスタで1つ**:helper と relay の連絡に使う `/run/rqrelay/helper.sock` は、クラスタが増えても1つのままです。
-  クラスタは、ソケットの名前ではなく、ソケットで送るメッセージの中のクラスタ名(`DIAL <クラスタ名>` など)で区別します。
-  そのため、クラスタ名はホストの中で重複しないようにします。使える文字は英小文字、数字、`-` で、32文字までです。
-  1台のホストで rqrelay を2組動かすことは想定していません(どうしても動かすなら、helper の `-sock` と relay の `-helper` で別のソケットを指定し、同じクラスタ名のポッドを両方が扱わないようにする必要があります)。
-- **通信路はクラスタ名で振り分ける**:相手のホストへは、443 で `GET /rqrelay/<クラスタ名>` を送ります。相手の relay は、同じ名前のポッドの中の 4002 につなぎます。
-  相手のホストにそのクラスタのポッドがなければ、そのクラスタの接続だけが失敗し、ほかのクラスタの通信には影響しません。
-- **認証はホスト単位**:`/etc/rqrelay/peers` に載っているホストは、そのホストにある**どのクラスタにも**つなげます。クラスタごとに相手を分けたい場合は、別のホスト(または別の鍵)にしてください。
-- **過半数はクラスタごとに独立**:どのクラスタも、そのクラスタのノードの過半数で動きます。あるクラスタが止まっても、ほかのクラスタは動き続けます。
-  ホストごとに参加するクラスタを変えることもできます(例:sys は全ホスト、アプリ用は一部のホストだけ)。
-- **起動もクラスタごと**:`rqlite@<クラスタ名>` を、クラスタごとに有効にします。設定は `/etc/rqlite/<クラスタ名>.env` です。
-- **rqguard**:`CLUSTERS` に書いたアプリ用クラスタを見ます。**どれか1つでも**リーダーがいなければ、そのホストの Web のポートに RST を返します。
-  今の rqguard はホストに1つで、アプリごとに分けて止めることはできません(1つのアプリのクラスタが止まると、そのホストの Web 全体が RST になります)。
+- **One pod per cluster**: each cluster's node runs in its own pod (`rq-<cluster>`).
+  rqlite listens on 4001 and 4002 in every pod, but the network namespaces are separate, so the ports do not collide.
+- **One rqrelay per host**: helper and relay are shared by all clusters. Every 2 seconds the helper looks for pods labelled `rqcluster=<cluster>`
+  and sets up forwarding inside each one it finds. Adding a cluster needs no rqrelay changes.
+- **One unix socket for all clusters**: `/run/rqrelay/helper.sock`, used between helper and relay, stays one socket however many clusters there are.
+  Clusters are told apart not by the socket but by the cluster name in the messages sent over it (`DIAL <cluster>` etc.).
+  Cluster names must therefore be unique on a host. Allowed: lowercase letters, digits and `-`, up to 32 characters.
+  Running two rqrelays on one host is not planned (if you must, give the helper's `-sock` and the relay's `-helper` a different socket, and make sure the two never handle pods with the same cluster name).
+- **Traffic is routed by cluster name**: to a peer host the relay sends `GET /rqrelay/<cluster>` over 443. The peer's relay connects to 4002 in the pod of that name.
+  If the peer has no pod for that cluster, only that cluster's connection fails; other clusters are not affected.
+- **Authentication is per host**: a host listed in `/etc/rqrelay/peers` can connect to **any cluster** on this host. To separate peers per cluster, use separate hosts (or keys).
+- **Each cluster has its own majority**: every cluster runs on the majority of its own nodes. When one cluster stops, the others keep running.
+  Hosts may join different sets of clusters (e.g. sys on every host, an app cluster on some hosts only).
+- **Started per cluster**: enable `rqlite@<cluster>` for each cluster. Its settings are in `/etc/rqlite/<cluster>.env`.
+- **rqguard**: watches the app clusters listed in `CLUSTERS`. If **any one** of them has no leader, it RSTs the host's web ports.
+  rqguard currently runs once per host and cannot stop apps separately (when one app's cluster stops, the whole web of that host gets RST).
 
-### sys クラスタで配布するもの・しないもの
+### What the sys cluster distributes and what it does not
 
-| 情報 | 配布方法 | 各ホストでの反映 |
+| Information | Distributed by | Applied on each host |
 |---|---|---|
-| DNS のゾーン | sys クラスタ(`zone`、`rr` 表) | `rqzone-export` がゾーンファイルと named のゾーン一覧を書き出す(60秒ごと) |
-| 証明書 | sys クラスタ(`cert` 表) | `rqcert-export` が `/etc/rqcert/<名前>/` に書き出し、Web サーバを再読み込みする |
-| 「IP と公開鍵」の一覧(`/etc/rqrelay/peers`) | **既定:手で書いて全ホストに配る(ssh、MCP など)**。選択:sys クラスタ(`peer` 表とシリアル) | relay がファイルの変更を検知して読み直す。選択時は `rqpeers-export` がシリアルを比べて書き出す(30秒ごと) |
+| DNS zones | sys cluster (tables `zone`, `rr`) | `rqzone-export` writes the zone files and named's zone list (every 60 s) |
+| Certificates | sys cluster (table `cert`) | `rqcert-export` writes them to `/etc/rqcert/<name>/` and reloads the web server |
+| "IP and public key" list (`/etc/rqrelay/peers`) | **Default: written by hand and copied to every host (ssh, MCP, ...)**. Optional: sys cluster (table `peer` and a serial) | The relay notices the file changed and reloads it. With the option, `rqpeers-export` compares serials and writes the file (every 30 s) |
 
-#### peers の配り方
+#### Distributing peers
 
-**既定(推奨、3〜5台程度)**:`/etc/rqrelay/peers` を手で書き、同じファイルを ssh や MCP で全ホストに配ります。
-先頭の `# serial N`(`YYYYMMDDnn`)を更新のたびに上げておくと、どのホストのファイルが新しいかを見比べられます。
+**Default (recommended, about 3–5 hosts)**: write `/etc/rqrelay/peers` by hand and copy the same file to every host with ssh or MCP.
+Raise the leading `# serial N` (`YYYYMMDDnn`) on every change, so you can see which host has the newest file.
 
-**選択:sys クラスタで配る**:各ホストで `touch /etc/rqrelay/peers-from-db` とし、`rqpeers-export` を常駐させます。
-このファイルがないと `rqpeers-export` は「無効」とログに出してすぐ終了します。以下はこの方式の説明です。
+**Optional: distribute through the sys cluster**: on each host run `touch /etc/rqrelay/peers-from-db` and keep `rqpeers-export` running.
+Without that file, `rqpeers-export` logs "disabled" and exits at once. The rest of this section describes this option.
 
 
-原本は sys クラスタの `peer` 表(`ip`、`pubkey`、`sni`、`note`)とシリアル(`peer_serial`)です。
-`rqpeers add/del` は、表の変更とシリアルの加算を1回のトランザクションで行います。
-シリアルは zone ファイルと同じ `YYYYMMDDnn` です。
+The source of truth is the sys cluster's `peer` table (`ip`, `pubkey`, `sni`, `note`) and serial (`peer_serial`).
+`rqpeers add/del` changes the table and increments the serial in one transaction.
+The serial has the same `YYYYMMDDnn` form as a zone serial.
 
-各ホストの `/etc/rqrelay/peers` は先頭に `# serial N` を持ち、`rqpeers-export` が次のように扱います。
+Each host's `/etc/rqrelay/peers` starts with `# serial N`, and `rqpeers-export` treats it as follows.
 
-| 状況 | 動作 |
+| Situation | Action |
 |---|---|
-| 表のシリアル > ファイルのシリアル | 表の内容で書き直す |
-| 表のシリアル ≦ ファイルのシリアル | 何もしない |
-| sys クラスタが答えない(ノード停止、リーダー不在) | 何もしない |
+| table serial > file serial | rewrite the file from the table |
+| table serial ≤ file serial | nothing |
+| sys cluster does not answer (node stopped, no leader) | nothing |
 
-- **データベースが動いていないとき**は、表に入れるのと同じ内容をファイルに手で書きます。
-  シリアルを表と同じにすれば、次に表が変わったときに自動で上書きされます。
-  表より大きくすれば、表のシリアルがそれを超えるまで手書きの内容が守られます
-  (表が誤っていてつながらなくなったときの復旧に使う)。
-- 表が空のときは書き出しません。
-- 表が自分の IP に自分以外の鍵を載せているときは、警告をログに出します
-  (ほかのホストがこのホストを拒否するため)。
+- **When the database is not running**, write by hand what you would put in the table.
+  With the same serial as the table, the file is overwritten automatically at the next table change.
+  With a larger serial, the hand-written content is kept until the table's serial exceeds it
+  (for recovery when a wrong table has cut hosts off).
+- Nothing is written while the table is empty.
+- If the table lists a key other than the host's own for the host's IP, a warning is logged
+  (the other hosts will refuse this host).
 
-なお、sys クラスタのノード間通信そのものが peers で相手を確認しているので、
-新しいホストは、ほかのホストの peers に載ってからでないと参加できません。
+The sys cluster's own node-to-node traffic is checked against peers, so a new host
+can join only after it is listed in the other hosts' peers.
 
-新しいホスト N を足す手順(試験済み):
+Adding a new host N (tested):
 
-1. N で鍵を作る(`rqrelay keygen /etc/rqrelay/node.key`、Web 側の証明書は `rqrelay cert`)。
-2. N の `/etc/rqrelay/peers` を手で書く。参加先の既存ホストの行と、表と同じシリアルを入れる。
-3. N の rqlite を `-join <既存ホスト>:4002` で起動する。参加の試行回数は多めにする
-   (例:`-join-attempts 100000 -join-interval 5s`)。
-   この時点では既存ホストが N を知らないので、N は参加できず、Web は RST のまま。
-4. 既存ホストで `rqpeers add <N の IP> <N の公開鍵> <SNI>` を実行する。
-   既存ホストに配られると N が参加して同期し、N のファイルも表の内容で上書きされる。
+1. Make a key on N (`rqrelay keygen /etc/rqrelay/node.key`; for the web side, `rqrelay cert`).
+2. Write N's `/etc/rqrelay/peers` by hand, with the lines of the existing hosts and the same serial as the table.
+3. Start N's rqlite with `-join <existing host>:4002`, with plenty of join attempts
+   (e.g. `-join-attempts 100000 -join-interval 5s`).
+   The existing hosts do not know N yet, so N cannot join and its web stays RST.
+4. On an existing host run `rqpeers add <N's IP> <N's public key> <SNI>`.
+   Once this reaches the existing hosts, N joins and catches up, and N's file is overwritten from the table.
 
-ホストを外す手順(試験済み):
+Removing a host (tested):
 
-1. そのホストの rqlite を止める(Web は rqguard により RST になる)。
-2. 残りのホストで、各クラスタから外す(`/remove`)。`rqpeers del <IP>` で表から消す。
+1. Stop that host's rqlite (its web gets RST from rqguard).
+2. On the remaining hosts, remove it from each cluster (`/remove`), and delete it from the table with `rqpeers del <IP>`.
 
-試験(3台)の結果:
+Test results (3 hosts):
 
-| 手順 | 結果 |
+| Step | Result |
 |---|---|
-| host3 の rqlite を止める | host3 の Web は RST。host1 と host2 で sys・t1 とも動作継続 |
-| host1 で host3 を各クラスタから外し、表から消す | 約20秒で host1 と host2 の peers から host3 が消えた(シリアル 01) |
-| host3 を新しい鍵で初期化し、host1 と host2 だけを手書きした peers で起動 | host1 が host3 からの接続を拒否し、host3 は参加できず RST のまま。host3 の手書きファイルは書き換えられなかった |
-| host2 で host3 の新しい鍵を表に登録 | 約5秒で host1 と host2 に配られて host3 が参加・同期し、host3 の peers も表の内容(シリアル 02)で上書きされた。全ノード正常、host3 の Web も 200 |
+| Stop host3's rqlite | host3's web returns RST. sys and t1 keep running on host1 and host2 |
+| On host1, remove host3 from each cluster and from the table | host3 disappeared from host1's and host2's peers in about 20 s (serial 01) |
+| Re-initialise host3 with a new key and start it with hand-written peers listing only host1 and host2 | host1 refused host3, host3 could not join and stayed RST. host3's hand-written file was not rewritten |
+| On host2, register host3's new key in the table | In about 5 s it reached host1 and host2, host3 joined and caught up, and host3's peers was overwritten from the table (serial 02). All nodes healthy, host3's web returned 200 |
 
-試験中、host3 の relay 用 nginx コンテナを再起動したら、コンテナの IP が変わりました。
-コンテナから relay へ通すファイアウォールのルールが古い IP のままになり、一時的に通信できませんでした。
-(peers の仕組みとは別の、試験環境の作り方の問題。自動起動の整備で、ルールを IP に依存しない形にする必要がある)
+During the test, restarting host3's nginx container for the relay changed the container's IP.
+The firewall rule letting the container reach the relay still had the old IP, and traffic stopped for a while.
+(A problem of the test setup, not of peers. The rule must not depend on the IP; see `rqrelay-nft` below.)
 
-## rqlite ノードの起動(systemd)
+## Starting rqlite nodes (systemd)
 
-`systemd/rqlite@.service` を `/etc/systemd/system/` に置き、クラスタごとに
-`/etc/rqlite/<クラスタ名>.env`(例:`systemd/rqlite-example.env`)を書いて
-`systemctl enable --now rqlite@<クラスタ名>` で起動します。データは名前付きボリューム `rq-<クラスタ名>-data` に置きます。
+Put `systemd/rqlite@.service` in `/etc/systemd/system/`, write `/etc/rqlite/<cluster>.env`
+for each cluster (example: `systemd/rqlite-example.env`) and start it with
+`systemctl enable --now rqlite@<cluster>`. Data lives in the named volume `rq-<cluster>-data`.
 
-- `-join` は、新しいクラスタの最初のノードを除き、**常に**付けます。参加の要請は10秒ごとに無期限に続けます。
-  - 参加済みのノードは、参加の要請を続けている間も raft が動くので、分断が解ければそのまま復帰します。
-  - 新しいノードは参加できるまで待ち続け、自分だけのクラスタを作りません。
-- プロセスが異常終了したときだけ、systemd が再起動します(5秒から始めて最大5分)。
+- `-join` is **always** given, except for the first node of a new cluster. Join requests repeat every 10 s without limit.
+  - A node that has already joined keeps running raft while it repeats join requests, so it rejoins by itself when a partition heals.
+  - A new node waits until it can join and never creates a cluster of its own.
+- systemd restarts the process only when it exits abnormally (starting at 5 s, up to 5 minutes).
 
-試験(3台)で確かめたこと:
+Tested (3 hosts):
 
-| 試験 | 変更前(参加の試行は数回で終了、自動再起動なし) | 変更後 |
+| Test | Before (few join attempts, no automatic restart) | After |
 |---|---|---|
-| 全台を分断し、分断中に全台の rqlite を再起動、約1分後に分断を解く | `-join` 付きのノードが参加に失敗して終了し、分断が解けても止まったままだった | 全台が動き続け、分断を解いて25秒以内に全ノード正常 |
-| 1台を分断し、その1台のデータを消して新しいノードとして起動、約1分後に分断を解く | (未試験) | 10秒ごとに参加を試み続け、分断を解いて8秒で参加・同期した |
+| Partition all hosts, restart rqlite on all of them during the partition, heal it after about 1 minute | Nodes with `-join` failed to join and exited, and stayed down after the partition healed | All kept running; all nodes healthy within 25 s of healing |
+| Partition one host, wipe its data and start it as a new node, heal after about 1 minute | (not tested) | Kept trying to join every 10 s; joined and caught up 8 s after healing |
 
-**注意(試験中に起きたこと)**:最初は「データがあれば `-join` を付けない」という条件分けにしていました。
-しかし参加に失敗した1回目の起動で空の raft の状態が作られ、2回目の起動でそれを「参加済み」と誤判定しました。
-`-join` なしで起動した rqlite は自分1台でクラスタを作り、リーダーになりました(スプリットブレイン)。
-さらにそのホストの rqguard は、そのクラスタを「正常」と見て Web の遮断を解きました。
-このため、終了と再起動で間隔を伸ばす方式はやめ、`-join` を常に付けて無期限に試み続ける形にしています。
+**Note (what happened during the test)**: at first the rule was "no `-join` if there is data".
+But the first, failed start created an empty raft state, and the second start took that as "already joined".
+rqlite started without `-join` formed a cluster of its own and became its leader (split brain).
+That host's rqguard then saw the cluster as "healthy" and unblocked the web.
+So instead of exiting and restarting with growing intervals, `-join` is always given and retried without limit.
 
-## そのほかの自動起動(systemd)
+## Other services (systemd)
 
-`systemd/` のユニットを `/etc/systemd/system/` に置き、`systemctl enable --now` で有効にします。
+Put the units in `systemd/` into `/etc/systemd/system/` and enable them with `systemctl enable --now`.
 
-| ユニット | 役割 | 設定ファイル |
+| Unit | Role | Configuration |
 |---|---|---|
-| `rqrelay-helper` | 各 rqlite ポッドの中で 4002 をリレーへ向ける(root) | なし |
-| `rqrelay-relay` | 443 でホスト間をつなぐ(ユーザー rqrelay)。helper を再起動すると一緒に再起動 | `/etc/rqrelay/relay.env`:`SELF=<このホストの IP>`、`LISTEN=127.0.0.1:14080` |
-| `rqguard` | アプリ用クラスタにリーダーがいない間、Web のポートに RST を返す(Claude の MCP の接続元は常に通す。`MCP4`・`MCP6` で変更可) | `/etc/rqguard.env`:`ALLOW="<相手ホストの IP>, <管理用の接続元>"` |
-| `rqzone-export` | sys クラスタからゾーンファイルを書き出す | `/etc/rqlite/rqzone-export.env`(任意) |
-| `rqcert-export` | sys クラスタから証明書を書き出し、変わったら `RELOAD` を実行 | `/etc/rqlite/rqcert-export.env`:`RELOAD="systemctl reload nginx"` |
-| `rqcert-renew`(timer) | 1日2回。certbot のあるホストのうち、リースを取れた1台が、残り30日を切った証明書を更新する。どのホストでも、残り14日を切ると失敗(`systemctl --failed` に出る) | `/etc/rqlite/rqcert-renew.env`(任意):`EMAIL=`、`RENEW_DAYS=30`、`WARN_DAYS=14`、`LEASE=3600` |
-| `rqpeers-export` | (任意)peers を sys クラスタから書き出す。`/etc/rqrelay/peers-from-db` がなければ起動しない | なし |
-| `rqrelay-nft` | (必要な場合だけ)下記参照 | `/etc/rqrelay/nft.env` |
+| `rqrelay-helper` | Points 4002 to the relay inside each rqlite pod (root) | none |
+| `rqrelay-relay` | Connects hosts over 443 (user rqrelay). Restarts together with the helper | `/etc/rqrelay/relay.env`: `SELF=<this host's IP>`, `LISTEN=127.0.0.1:14080` |
+| `rqguard` | While an app cluster has no leader, returns RST on the web ports (Claude's MCP addresses always pass; change with `MCP4`/`MCP6`) | `/etc/rqguard.env`: `ALLOW="<peer IPs>, <admin addresses>"` |
+| `rqzone-export` | Writes zone files from the sys cluster | `/etc/rqlite/rqzone-export.env` (optional) |
+| `rqcert-export` | Writes certificates from the sys cluster and runs `RELOAD` when they change | `/etc/rqlite/rqcert-export.env`: `RELOAD="systemctl reload nginx"` |
+| `rqcert-renew` (timer) | Twice a day. Among the hosts with certbot, the one that takes the lease renews certificates with less than 30 days left. On every host it fails when a certificate has less than 14 days left (shows in `systemctl --failed`) | `/etc/rqlite/rqcert-renew.env` (optional): `EMAIL=`, `RENEW_DAYS=30`, `WARN_DAYS=14`, `LEASE=3600` |
+| `rqpeers-export` | (optional) Writes peers from the sys cluster. Does not start without `/etc/rqrelay/peers-from-db` | none |
+| `rqrelay-nft` | (only when needed) see below | `/etc/rqrelay/nft.env` |
 
-**nginx をコンテナで動かし、ファイアウォールが既定で拒否する場合**(`rqrelay-nft`):
-nginx からリレーへの接続(`LISTEN`)と、ユーザー rqrelay から相手の 443 への接続を許可するルールが必要です。
-コンテナのアドレスは作り直すと変わるため、`rqrelay-nft` が10秒ごとにコンテナのアドレスと peers を調べ、
-違っていればルールを入れ替えます(`TABLE="inet filter"`、`WEB=<コンテナ名>`、`LISTEN_IP=<ブリッジのアドレス>`)。
-ホストの nginx が `127.0.0.1:14080` へ渡す構成では不要です。
+**When nginx runs in a container and the firewall drops by default** (`rqrelay-nft`):
+rules are needed to let nginx reach the relay (`LISTEN`) and to let user rqrelay reach the peers' 443.
+The container's address changes when it is recreated, so every 10 s `rqrelay-nft` checks the container's
+address and peers and replaces the rules when they differ (`TABLE="inet filter"`, `WEB=<container name>`, `LISTEN_IP=<bridge address>`).
+Not needed when the host's nginx passes to `127.0.0.1:14080`.
 
-Web コンテナは `podman update --restart always <コンテナ名>` とし、`podman-restart.service` を有効にして起動時に戻します。
+Set web containers to `podman update --restart always <container name>` and enable `podman-restart.service` so they come back at boot.
 
-試験(3台):全部をこの形に移したあと、**3台を同時に再起動**しました。何も手を加えずに約2分で、
-sys・t1 とも全ノード正常、ラウンドロビンの名前と各ノードの名前(3つ)の HTTPS がすべて 200 に戻りました。
+Test (3 hosts): after moving everything to this form, **all 3 hosts were rebooted at the same time**. Without any manual step,
+in about 2 minutes all sys and t1 nodes were healthy and HTTPS returned 200 for the round-robin name and each node's name (3).
 
-## DNS と証明書(sys クラスタ)
+## DNS and certificates (sys cluster)
 
-権威 DNS(named)のゾーンと、Web の証明書を sys クラスタに置き、各ホストに書き出します。
+The authoritative DNS (named) zones and the web certificates are kept in the sys cluster and written out on each host.
 
-表(sys クラスタ。`cert` と `peer` はスクリプトが作ります):
+Tables (sys cluster; `cert` and `peer` are created by the scripts):
 
 ```sql
 CREATE TABLE zone (name TEXT PRIMARY KEY, serial INTEGER NOT NULL, ttl INTEGER NOT NULL,
@@ -272,7 +273,7 @@ CREATE TABLE rr (id INTEGER PRIMARY KEY, zone TEXT NOT NULL REFERENCES zone(name
   name TEXT NOT NULL, type TEXT NOT NULL, ttl INTEGER, data TEXT NOT NULL);
 ```
 
-ゾーンの例(`rqsys execute '[...]'` で入れる):
+Example zone (insert with `rqsys execute '[...]'`):
 
 ```sql
 INSERT INTO zone VALUES ('example.org', 2026010101, 300, 'ns1.example.org.', 'hostmaster.example.org.', 3600, 600, 604800, 60);
@@ -284,12 +285,12 @@ INSERT INTO rr (zone, name, type, data) VALUES
   ('example.org', 'n0', 'A', '192.0.2.1'), ('example.org', 'n1', 'A', '192.0.2.2'), ('example.org', 'n2', 'A', '192.0.2.3');
 ```
 
-- `rr` を変えたら、同じトランザクションで `zone.serial` を上げます(セカンダリを使う場合のため)。
-- `rqzone-export` は、`/var/named/rq/` にゾーンファイルを、`/etc/named/rqzones.conf` にゾーン一覧を書きます。
-  named.conf に `include "/etc/named/rqzones.conf";` を足してください。`named-checkzone` を通らないゾーンは一覧に載せません。
-- `app` の TTL は短く(例:30〜60秒)しておくと、止まったホストを外したときに早く反映されます。
+- When you change `rr`, raise `zone.serial` in the same transaction (for secondaries).
+- `rqzone-export` writes zone files to `/var/named/rq/` and the zone list to `/etc/named/rqzones.conf`.
+  Add `include "/etc/named/rqzones.conf";` to named.conf. Zones that fail `named-checkzone` are left out of the list.
+- Keep the TTL of `app` short (e.g. 30–60 s), so removing a stopped host takes effect quickly.
 
-証明書(Let's Encrypt の DNS-01)は、どれか1台で certbot を実行します。TXT は sys クラスタ経由で全ホストの named に配られます。
+Certificates (Let's Encrypt, DNS-01): run certbot on any one host. The TXT reaches every host's named through the sys cluster.
 
 ```sh
 certbot certonly --manual --preferred-challenges dns \
@@ -299,42 +300,43 @@ certbot certonly --manual --preferred-challenges dns \
   --cert-name app.example.org -d app.example.org -d n0.example.org -d n1.example.org -d n2.example.org
 ```
 
-発行された証明書と鍵は `cert` 表に入り、各ホストの `rqcert-export` が `/etc/rqcert/app.example.org/` に書き出して nginx を再読み込みします。
-### 証明書の更新(`rqcert-renew`)
+The issued certificate and key go into table `cert`; each host's `rqcert-export` writes them to `/etc/rqcert/app.example.org/` and reloads nginx.
 
-更新は、certbot の `renew` やそのタイマーではなく、`rqcert-renew.timer` で行います。全ホストで有効にします。
+### Renewing certificates (`rqcert-renew`)
+
+Renewal is done by `rqcert-renew.timer`, not by certbot's `renew` or its timer. Enable it on every host.
 
 ```sh
 systemctl enable --now rqcert-renew.timer
-rqcert-renew --dry-run                         # certbot のあるホストで:ステージング環境で試す
+rqcert-renew --dry-run                         # on a host with certbot: try against the staging server
 ```
 
-- 更新が必要な証明書を見つけた、certbot のあるホストが、sys クラスタの `cert_lease` 表の1行(リース)を取ります。
-  取れたホストだけが更新し、ほかのホストは飛ばします。書き込みには過半数が要るので、2台が同時に取ることはありません。
-- 更新が終われば、リースを手放します。取ったホストが途中で止まっても、`LEASE` 秒(既定1時間)で切れて、別のホストが取ります。
-- certbot のないホストは何もしません。certbot のあるホストが1台でも動いていれば更新されます。sys クラスタのリーダーがどのホストかには関係ありません。
-- 更新する名前は `cert` 表の証明書から読み、certbot のアカウントもなければその場で作ります。
-  そのため、最初に発行したホストを外しても更新は続きます。certbot は、できれば2台以上に入れておきます。
-- `rqcert-renew` は `--no-autorenew` を付けて発行します。OS の `certbot-renew.timer` は止めずにそのままにします(ホスト自身の証明書、たとえば vps-mcp のものを更新しているため)。このタイマーは、`rqcert-renew` の証明書には手を出しません。
-- 期限の近い証明書があると、全ホストで `rqcert-renew.service` が失敗します。更新が止まっていることに気づけます。
-- DNS-01 のフック(`rqacme-hook auth`)は、応答する NS がすべて TXT を返すまで待ちます。止まっていて応答しない NS は待ちません。
+- A host with certbot that finds a certificate due takes one row (the lease) in the sys cluster's `cert_lease` table.
+  Only the host holding it renews; the others skip. Writing needs the majority, so two hosts never hold it at once.
+- After renewing, the host releases the lease. If it stops halfway, the lease expires after `LEASE` seconds (default 1 hour) and another host takes it.
+- Hosts without certbot do nothing. Renewal happens as long as one host with certbot is running. Which host is the sys leader does not matter.
+- The names to renew are read from the certificate in table `cert`, and a certbot account is created on the spot if missing.
+  So renewal continues even after the host that first issued the certificate is removed. Install certbot on two or more hosts if you can.
+- `rqcert-renew` issues with `--no-autorenew`. Leave the OS's `certbot-renew.timer` running (it renews the host's own certificate, e.g. vps-mcp's). That timer does not touch `rqcert-renew`'s certificates.
+- When a certificate gets close to expiry, `rqcert-renew.service` fails on every host, so a stalled renewal gets noticed.
+- The DNS-01 hook (`rqacme-hook auth`) waits until every name server that answers serves the TXT. It does not wait for a stopped name server that does not answer.
 
-**試験(3台、1台は certbot なし)**:
-- 最初に発行したホストとは別の、certbot の状態を持たないホストで、`--dry-run` と実際の更新の両方が通りました。新しい証明書は表を経由して3台すべてに配られました。
-- certbot のないホストが sys のリーダーのまま、3台で同時に `--dry-run` を実行すると、1台だけがリースを取って更新し、もう1台は `lease held by ...: skipping`、certbot のないホストは何もしませんでした。
-- 止まったホストがリースを持ったままの状態を作ると、別のホストは期限まで待ち、期限が切れてからリースを取って更新しました。
-メモリが 512MB 程度のホストでは、EPEL からの `dnf install certbot` がメモリ不足で止まることがありました。
+**Tests (3 hosts, one without certbot)**:
+- On a host other than the one that first issued the certificate, with no certbot state, both `--dry-run` and a real renewal succeeded. The new certificate reached all 3 hosts through the table.
+- With the certbot-less host as sys leader, running `--dry-run` on all 3 hosts at once: one host took the lease and renewed, another printed `lease held by ...: skipping`, and the host without certbot did nothing.
+- With a stopped host left holding the lease, another host waited until it expired, then took the lease and renewed.
+On a host with about 512MB of memory, `dnf install certbot` from EPEL sometimes stalled for lack of memory.
 
-nginx の設定は `examples/nginx-rqrelay.conf`(ホスト間の通信)と `examples/nginx-app.conf`(アプリ)を参照してください。
+For nginx, see `examples/nginx-rqrelay.conf` (between hosts) and `examples/nginx-app.conf` (app).
 
-## 1台から始める・ホストを足す
+## Start from one host, add hosts
 
-ここでは例として、ホストの IP を `192.0.2.1`、`192.0.2.2`、`192.0.2.3` とします。
+In this example the hosts are `192.0.2.1`, `192.0.2.2` and `192.0.2.3`.
 
-### 1. ホストにインストールする(どのホストも同じ)
+### 1. Install on a host (the same on every host)
 
 ```sh
-# root で。podman と golang、git は OS のパッケージから
+# as root. podman, golang and git from the OS packages
 git clone https://github.com/paijp/rqlite-web-dns-on-vps /usr/local/src/rqlite-web-dns-on-vps
 cd /usr/local/src/rqlite-web-dns-on-vps
 (cd rqrelay && go build -o /usr/local/bin/rqrelay .)
@@ -345,21 +347,21 @@ useradd -r -s /sbin/nologin rqrelay
 install -d -m 0750 -g rqrelay /etc/rqrelay
 install -d /etc/rqlite
 cd /etc/rqrelay
-/usr/local/bin/rqrelay keygen node.key      # 表示された公開鍵を控える
+/usr/local/bin/rqrelay keygen node.key      # note the public key it prints
 /usr/local/bin/rqrelay cert node.key > node.crt
 chgrp rqrelay node.key node.crt && chmod 0640 node.key node.crt
 ```
 
-- `node.key` と `node.crt` は、relay 用の nginx の `ssl_certificate_key`・`ssl_certificate` にも使います(相手はこの鍵を固定して確認します)。
-- relay(ユーザー rqrelay)が鍵を読めるよう、`/etc/rqrelay` と `node.key` のグループを rqrelay にします。
-  **試験で、これを忘れて relay が `permission denied` で起動しなかった**ことがあります。
-- `sudo` では `/usr/local/bin` がパスに入らないことがあります。上の例はフルパスで書いています。
+- `node.key` and `node.crt` are also the relay nginx's `ssl_certificate_key` and `ssl_certificate` (the peers pin this key).
+- Give `/etc/rqrelay` and `node.key` the group rqrelay so the relay (user rqrelay) can read the key.
+  **In a test, forgetting this made the relay fail to start with `permission denied`.**
+- With `sudo`, `/usr/local/bin` may not be in the path. The example above uses full paths.
 
-続けて、`/etc/rqrelay/relay.env`、`/etc/rqguard.env`、`/etc/rqlite/rqcert-export.env`(必要なら `/etc/rqrelay/nft.env`)を書きます(「そのほかの自動起動」参照)。
+Then write `/etc/rqrelay/relay.env`, `/etc/rqguard.env` and `/etc/rqlite/rqcert-export.env` (and `/etc/rqrelay/nft.env` if needed); see "Other services".
 
-### 2. 1台目:クラスタを作る
+### 2. First host: create the cluster
 
-`/etc/rqrelay/peers` には自分の行だけを書き、`JOIN` を**空**にしてノードを起動します。
+Put only this host's line in `/etc/rqrelay/peers`, leave `JOIN` **empty** and start the node.
 
 ```sh
 cat > /etc/rqlite/sys.env <<E
@@ -371,77 +373,78 @@ E
 systemctl enable --now rqrelay-helper rqrelay-relay rqlite@sys
 ```
 
-`JOIN` が空で起動できるのは、そのクラスタの最初のノードを作るときだけです(空のデータで起動すると、自分1台のクラスタを作るため)。
-2台目以降を足したら、1台目の `JOIN` にもほかのノードを書いておきます。
+An empty `JOIN` is only for creating the first node of a cluster (started with empty data, it creates a one-node cluster).
+After adding more hosts, put the other nodes into the first host's `JOIN` as well.
 
-### 3. 2台目以降:ホストを足す
+### 3. More hosts: add a host
 
-1. 新しいホストで「1. インストール」を行い、公開鍵を控える。
-2. **全ホスト**の `/etc/rqrelay/peers` に新しいホストの行(`IP 公開鍵 [SNI]`)を足し、新しいホストにも同じファイルを置く。
-   relay は変更を自動で読み直します。
-3. 新しいホストで `JOIN` に既存ノードを書いて起動する(`JOIN=192.0.2.1:4002,192.0.2.2:4002`)。
+1. On the new host, do "1. Install" and note its public key.
+2. Add the new host's line (`IP public-key [SNI]`) to `/etc/rqrelay/peers` on **every host**, and put the same file on the new host.
+   The relay reloads it by itself.
+3. On the new host, put existing nodes in `JOIN` and start it (`JOIN=192.0.2.1:4002,192.0.2.2:4002`).
 
-### vps-mcp(full 版)と同じホストに入れる場合
+### On the same host as vps-mcp (full edition)
 
-[vps-mcp](https://github.com/paijp/vps-mcp) の full 版を入れたホスト(Rocky Linux 10、メモリ 450MB)に入れて、既存の2台に参加させました。
-full 版の nginx・BIND・certbot はそのまま使えます。次の点に注意してください。
+This was installed on a host running the full edition of [vps-mcp](https://github.com/paijp/vps-mcp) (Rocky Linux 10, 450MB of memory), which joined the two existing hosts.
+The full edition's nginx, BIND and certbot are used as they are. Note the following.
 
-- **追加で入れるもの**:`dnf install -y podman bind-utils`(Go と certbot は full 版が入れます)。
-- **nginx**:`examples/nginx-rqrelay.conf` を `/etc/nginx/conf.d/` に置くだけで動きます。
-  ただし、ファイル名の順で `rqrelay.conf` が `vps-mcp.conf` より先に読まれ、SNI のない接続の既定のサーバーになります(MCP は SNI 付きなので影響はありません)。
-- **BIND**:`/etc/named.conf` の最後に `include "/etc/named/rqzones.conf";` を足します。
-  full 版の `make …setupdone` をやり直すと `named.conf` が書き直されるので、そのときは足し直してください。
-  sys クラスタで配るゾーンは、full 版のドメインのゾーンとは別の名前にします(同じ名前を両方で持つと named が起動しません)。
-- **certbot**:full 版は `certbot-renew.timer` で自分の証明書を更新しています。このタイマーは止めません。
-  `rqcert-renew` は `--no-autorenew` で発行するので、両者は干渉しません(full 版の証明書の `certbot renew --dry-run` と `rqcert-renew --dry-run` の両方が通りました)。
-- **rqguard と MCP**:rqguard は 443 全体に RST を返しますが、Claude の接続元(Anthropic が公開している範囲、
-  `MCP4=160.79.104.0/21`、`MCP6=2607:6bc0::/48`)は常に通します。ブロック中も MCP は使えます。
-  試験:試験用の接続元を `MCP4` に入れると、ブロック中も MCP に接続できました。既定の範囲では、範囲外からの接続は切れ、戻すと回復しました。
-  公開範囲が変わったら `/etc/rqguard.env` の `MCP4`・`MCP6` で上書きします。
-- **週1回の再起動**(`vps-mcp-reboot.timer`、日曜 4:00 ± 10分):全ホストが同時に再起動すると、数分間過半数が欠けます。
-  ホストごとに `systemctl edit vps-mcp-reboot.timer` で `OnCalendar` をずらしてください(例:1台目は日曜、2台目は月曜)。
-- **メモリ**:sys と t1 の2つのクラスタで、使用 約220MB、full 版が作る swap(約1.2GB)を少し使う程度でした。
-  dnf の実行中は余裕がなくなります。1GB 以上を勧めます。
+- **Additional packages**: `dnf install -y podman bind-utils` (Go and certbot come with the full edition).
+- **nginx**: putting `examples/nginx-rqrelay.conf` into `/etc/nginx/conf.d/` is enough.
+  By file name order, `rqrelay.conf` is read before `vps-mcp.conf` and becomes the default server for connections without SNI (MCP uses SNI, so it is not affected).
+- **BIND**: add `include "/etc/named/rqzones.conf";` at the end of `/etc/named.conf`.
+  Running the full edition's `make …setupdone` again rewrites `named.conf`; add it again then.
+  Zones distributed by the sys cluster must have names other than the full edition's own zone (if both serve the same name, named does not start).
+- **certbot**: the full edition renews its own certificate with `certbot-renew.timer`. Do not stop that timer.
+  `rqcert-renew` issues with `--no-autorenew`, so the two do not interfere (both `certbot renew --dry-run` for the full edition's certificate and `rqcert-renew --dry-run` succeeded).
+- **rqguard and MCP**: rqguard RSTs all of 443, but always lets Claude's addresses through (the ranges Anthropic publishes,
+  `MCP4=160.79.104.0/21`, `MCP6=2607:6bc0::/48`). MCP keeps working while rqguard blocks.
+  Test: with a test client's address in `MCP4`, MCP stayed reachable while blocking. With the default ranges, connections from outside them were cut and came back afterwards.
+  If the published ranges change, override `MCP4`/`MCP6` in `/etc/rqguard.env`.
+- **Weekly reboot** (`vps-mcp-reboot.timer`, Sunday 4:00 ± 10 minutes): if all hosts reboot at once, the majority is lost for a few minutes.
+  Stagger `OnCalendar` per host with `systemctl edit vps-mcp-reboot.timer` (e.g. Sunday on the first host, Monday on the second).
+- **Memory**: with two clusters (sys and t1), about 220MB was used plus a little of the swap the full edition creates (about 1.2GB).
+  It gets tight while dnf runs. 1GB or more is recommended.
 
-### 4. ホストを外す・入れ直す
+### 4. Remove or reinstall a host
 
-1. 残るホストのどれかで、そのノードをクラスタから外す:pod 内の `DELETE /remove`、本文 `{"id":"<NODE_ID>"}`。
-2. 外したホストの行を各ホストの peers から消す(入れ直すなら、新しい公開鍵に書き換える)。
-3. 入れ直すなら、データ(`rq-<クラスタ名>-data` ボリューム)を消してから 3. と同じ手順で起動する。
+1. On a remaining host, remove the node from the cluster: `DELETE /remove` inside the pod, body `{"id":"<NODE_ID>"}`.
+2. Delete the host's line from every host's peers (when reinstalling, replace it with the new public key).
+3. When reinstalling, delete the data (the `rq-<cluster>-data` volume) and start it as in step 3.
 
-### 試験(3台)
+### Tests (3 hosts)
 
-**接続相手の確認(鍵の固定)**:ホストの1台から、別のホストの relay に次の接続を試しました。
-| 接続 | 結果 |
+**Checking the peer (key pinning)**: from one host, these connections were tried against another host's relay.
+
+| Connection | Result |
 |---|---|
-| 自分の証明書(正しい組み合わせ) | 101(接続) |
-| クライアント証明書なし | 403 |
-| **別のノードの証明書と鍵**を、自分のアドレスから | 403(relay が `refused`) |
-| peers にない新しい鍵 | 403 |
-| 新しい鍵 + `X-Rqrelay-Cert` ヘッダーの偽装 | 403(nginx がヘッダーを上書き) |
-| 正しい証明書を、peers にないアドレスから | 403 |
-| 出る側:peers の相手の鍵を別のノードのものに書き換え | 接続しない(`peer key mismatch`) |
+| Own certificate (correct pair) | 101 (connected) |
+| No client certificate | 403 |
+| **Another node's certificate and key**, from own address | 403 (relay logs `refused`) |
+| A fresh key not in peers | 403 |
+| Fresh key + forged `X-Rqrelay-Cert` header | 403 (nginx overwrites the header) |
+| Correct certificate from an address not in peers | 403 |
+| Outgoing: peer's key in peers replaced by another node's | no connection (`peer key mismatch`) |
 
 
-| 試験 | 結果 |
+| Test | Result |
 |---|---|
-| 新しいクラスタ demo を host2 1台で作り、書き込む | 1台でリーダーになり、書き込めた |
-| host3 を足して2台に | 参加・同期した。host3(フォロワー)からの書き込みもリーダーへ転送された |
-| 2台のうち host3 を止める | 書き込めない(`leader not found`)。2台では1台も止められないことを確認 |
-| host1 を足して3台に。最初の host2 の `JOIN` をほかの2台に変えてから host2 を止める | 書き込めた。host2 を起動し直すと最新の内容に追いついた |
-| host2 を sys・t1・demo から外し、rqrelay・スクリプト・ユニット・鍵・データ・ユーザーをすべて消して、公開リポジトリから入れ直す(新しい鍵、peers は手で配布) | 3クラスタとも参加・同期し(sys の rr 29行も一致)、Web も 200 に戻った。relay 用コンテナを再起動してアドレスが変わったが、`rqrelay-nft` が自動でルールを直した |
+| Create a new cluster demo on host2 alone and write to it | Became leader alone and accepted writes |
+| Add host3 (2 hosts) | Joined and caught up. Writes to host3 (follower) were forwarded to the leader |
+| Stop host3 of the two | Writes fail (`leader not found`). Confirms that 2 hosts tolerate no stop |
+| Add host1 (3 hosts). Change the first host2's `JOIN` to the other two, then stop host2 | Writes succeeded. Restarted host2 caught up |
+| Remove host2 from sys, t1 and demo, delete rqrelay, scripts, units, keys, data and the user, and reinstall from the public repository (new key, peers copied by hand) | All 3 clusters joined and caught up (sys's 29 rr rows matched), and the web returned 200. Restarting the relay container changed its address, and `rqrelay-nft` fixed the rules by itself |
 
-## これからの検討
+## Future work
 
-- **止まったホストを DNS から外す**:今は手で `rr` から消します。
-  クライアントは、止まったホストに当たると、別のアドレスを試すか(ブラウザ)、送り直します(デバイスのサンプル)。
-  SORACOM Beam は止まったホストに当たっても別のアドレスを試さず、502 を返します。どちらの場合も、外せば、そもそも当たらなくなります。
-  自動で外すなら、外す判断を1か所(sys クラスタのリーダーなど)で行い、過半数が残る範囲に限るなど、誤って全部を外さない仕組みが必要です。
-- **ホストが壊れたとき**:まずそのホストを `rr` の `app` から外し(ラウンドロビンから外す)、次に ssh でそのホストの rqguard を止めて、MCP で入って直します。
-  ネットワークの分断なら MCP も ssh も届かない可能性が高く、最後の手段は ssh です。
-- **バックアップ**:投票しない(non-voter)ノードを参加させ、そこでバックアップを取る想定です。投票しないので、止まっても過半数に影響しません。
-- **証明書の秘密鍵がデータベースに入っている**:`cert` 表には Web の証明書の秘密鍵が入っています。
-  sys クラスタの全ノードとそのバックアップに鍵があることになります。
-  sys に参加させるホストと、バックアップの置き場所は、鍵を置いてよい場所に限ってください。
-  ホスト間の通信路(rqrelay)は暗号化されていますが、各ホストのディスク上では暗号化していません。
-- **rqguard はホスト単位**:1つのアプリのクラスタが止まると、そのホストの Web 全体が RST になります。アプリごとに分けるのはこれからです。
+- **Removing a stopped host from DNS**: done by hand in `rr` for now.
+  When a client hits a stopped host, it tries another address (browsers) or resends (the device samples).
+  SORACOM Beam does not try another address on a stopped host; it returns 502. Either way, removing the host means it is not hit at all.
+  To remove hosts automatically, the decision must be made in one place (e.g. the sys cluster's leader) and limited so a majority stays, so that everything is never removed by mistake.
+- **When a host breaks**: first take it out of `app` in `rr` (out of the round robin), then stop rqguard on that host with ssh, and log in with MCP to fix it.
+  On a network partition, neither MCP nor ssh is likely to get through; ssh is the last resort.
+- **Backups**: the plan is to add a non-voting node and take backups there. It does not vote, so stopping it does not affect the majority.
+- **Certificate private keys are in the database**: table `cert` holds the web certificates' private keys.
+  Every node of the sys cluster, and its backups, hold the keys.
+  Only let hosts and backup locations that may hold the keys join sys.
+  The path between hosts (rqrelay) is encrypted, but the data on each host's disk is not.
+- **rqguard works per host**: when one app's cluster stops, the whole web of that host gets RST. Separating it per app is future work.

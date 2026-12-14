@@ -1,35 +1,35 @@
-# 共有鍵で暗号化するデバイスからの書き込みのサンプル
+# Writing from devices with a shared key
 
-TLS を使えない小さなデバイス(PIC32MX と WROOM-02 など)から、平文の HTTP(80番)でアプリ用クラスタ(t1)に書き込むサンプルです。
-本文は共有鍵の ChaCha20-Poly1305 で暗号化し、改ざんの検出もします。
-デバイス側は [paijp/single-file-chacha20poly1305](https://github.com/paijp/single-file-chacha20poly1305) の `sample-32mx-wroom02` です。
+A sample for small devices that cannot use TLS (PIC32MX with WROOM-02, for example) to write to the app cluster (t1) over plain HTTP (port 80).
+The body is encrypted with ChaCha20-Poly1305 using a shared key, which also detects tampering.
+The device side is `sample-32mx-wroom02` of [paijp/single-file-chacha20poly1305](https://github.com/paijp/single-file-chacha20poly1305).
 
-| ファイル | 役割 |
+| File | Role |
 |---|---|
-| `c20rec` | サーバ側の受け口(Python、標準ライブラリのみ。暗号も Python で実装)。各ホストで動かし、nginx から unix ソケットで受ける |
-| `c20rec.service` | `c20rec` の systemd ユニット |
+| `c20rec` | Server side (Python, standard library only; the cipher is implemented in Python too). Runs on each host and is reached from nginx over a unix socket |
+| `c20rec.service` | systemd unit for `c20rec` |
 
-## 仕組み
+## How it works
 
-デバイスは `GET /wifi0/?id=<ID>&key0c20=<16進>` を送ります。16進の中身は `nonce(12) + 暗号文 + タグ(16)` です。
+The device sends `GET /wifi0/?id=<ID>&key0c20=<hex>`. The hex is `nonce(12) + ciphertext + tag(16)`.
 
-- nonce は、デバイスが一生増やし続ける値です。起動のたびに増える値(フラッシュに保存)と、送るたびに増える値でできています。
-  最後のビットは「返信は不要」の印です。
-- サーバは、デバイスごとに鍵と、最後に受け取った nonce と、その返信を t1 に持ちます(`c20_dev`)。
+- The nonce only ever grows over the device's life. It is made of a value that grows at each boot (stored in flash) and a value that grows at each send.
+  The last bit marks "no reply needed".
+- For each device the server keeps, in t1, the key, the last nonce received and its reply (`c20_dev`).
 
-| 届いた nonce | サーバの判断 | 処理 |
+| Nonce received | Server's view | Action |
 |---|---|---|
-| 最後の nonce と同じ | 送り直し | 書かずに、前回の返信をそのまま返す |
-| 最後の nonce より大きい | 新規 | 1つのトランザクションで、最後の nonce が読んだときのままなら、記録(`c20_rec`)を書いて nonce と返信を更新する |
-| それ以外 | 再送攻撃、または遅れて届いた要求 | 何も返さない |
+| same as the last nonce | resend | Writes nothing and returns the previous reply as it was |
+| larger than the last nonce | new | In one transaction, if the last nonce is still what was read, writes the record (`c20_rec`) and updates the nonce and reply |
+| anything else | replay, or a late request | Returns nothing |
 
-- 2台のサーバに同じ要求が同時に届いても、トランザクションの条件で片方だけが書き込み、もう片方は保存された返信を返します。
-- デバイスは、失敗(接続できない、返信がない、nonce やタグが合わない)したら、**同じ nonce・同じ内容**で送り直します。
-  DNS ラウンドロビンで別のサーバに届いても、二重には書かれません。
-- 鍵がそのまま認証になります。Wio LTE のサンプル(`wiolte/`)と違い、なりすましや再送攻撃も防げます。
-- サンプルの返信は、受け取った内容に `r` と、応答したサーバの名前(`NAME`)を付けたものです(どのサーバが答えたかを見るため)。
+- If the same request reaches two servers at once, the transaction's condition lets only one write; the other returns the stored reply.
+- On failure (cannot connect, no reply, nonce or tag mismatch) the device resends **the same nonce and content**.
+  Even when DNS round robin sends it to another server, it is not written twice.
+- The key itself is the authentication. Unlike the Wio LTE sample (`wiolte/`), this also prevents impersonation and replay.
+- The sample's reply is the received content plus `r` and the replying server's name (`NAME`), to show which server answered.
 
-## サーバ側の設定
+## Server setup
 
 ```sh
 install -m 0755 c20rec/c20rec /usr/local/sbin/
@@ -40,44 +40,44 @@ CLUSTER=t1
 NAME=host1
 X
 systemctl enable --now c20rec
-CLUSTER=t1 /usr/local/sbin/c20rec init      # テーブルを作る(1回だけ、どのホストでも)
+CLUSTER=t1 /usr/local/sbin/c20rec init      # creates the tables (once, on any host)
 ```
 
-nginx(80番の `server` ブロック、`examples/nginx-app.conf` 参照):
+nginx (in the port 80 `server` block; see `examples/nginx-app.conf`):
 
 ```nginx
 location /wifi0/ { proxy_pass http://unix:/run/c20rec/c20rec.sock:; }
 ```
 
-デバイスを登録します(鍵は 32バイトの乱数、ID は英数字 4〜32文字)。
+Register a device (the key is 32 random bytes, the ID 4–32 alphanumeric characters).
 
 ```sh
 id=$(openssl rand -hex 8); key=$(openssl rand -hex 32)
-# t1 に: INSERT INTO c20_dev (id, key) VALUES ('<id>', '<key>')
-echo "C20P:K:$key;U:http://app.example.org/wifi0/?id=$id&key0c20=;;"   # デバイスに読ませる設定
+# in t1: INSERT INTO c20_dev (id, key) VALUES ('<id>', '<key>')
+echo "C20P:K:$key;U:http://app.example.org/wifi0/?id=$id&key0c20=;;"   # settings for the device to read
 ```
 
-デバイスのフラッシュを書き直すと、起動のたびに増える値が 0 に戻ります。
-そのときは `UPDATE c20_dev SET last_nonce = '', last_resp = '' WHERE id = '<id>'` で、サーバ側の最後の nonce も消してください
-(消さないと、古い nonce として無視され続けます)。
+Reflashing the device resets the per-boot value to 0.
+Then also clear the server's last nonce with `UPDATE c20_dev SET last_nonce = '', last_resp = '' WHERE id = '<id>'`
+(otherwise the device's requests keep being ignored as old nonces).
 
-## 試験(3台、実機)
+## Tests (3 hosts, real device)
 
-デバイスは約3秒ごとに送信し、その間にサーバの一部を止めました。
+The device sent about every 3 s while parts of the servers were stopped.
 
-| 試験 | 結果 |
+| Test | Result |
 |---|---|
-| 全台動作中 | WROOM-02 は接続のたびに名前を引き直し、ほぼ毎回別のサーバに届いた |
-| 1台の受け口を止める(nginx が 502) | 送り直しで別のサーバに届いた |
-| 1台の Web を止める(接続できない) | 10秒で時間切れ、送り直しで別のサーバに届いた |
-| 1台の t1 を止める(受け口が 503) | 送り直しで別のサーバに届いた |
-| 上の3つを続けて行う間の41回 | 41回とも1回ずつ記録された。取りこぼし・二重の書き込みなし |
-| 送り直しのない版で同じ試験 | 31回のうち6回を取りこぼした(二重の書き込みはなし) |
-| 同じ nonce の要求を別のサーバへ送る | 前回と同じ返信が返り、書き込みは1回だけ |
-| 再起動後 | nonce が前より大きくなり、受け付けられた |
+| All hosts up | WROOM-02 resolves the name on every connection, and almost every request reached a different server |
+| Stop the receiver on one host (nginx 502) | The resend reached another server |
+| Stop the web on one host (cannot connect) | Timed out in 10 s; the resend reached another server |
+| Stop t1 on one host (receiver 503) | The resend reached another server |
+| 41 sends during the three steps above | All 41 recorded exactly once. Nothing lost or doubled |
+| The same test with a version without resends | 6 of 31 lost (none doubled) |
+| Send a request with the same nonce to another server | The previous reply came back; written only once |
+| After a reboot | The nonce was larger than before and was accepted |
 
-試験の途中で、デバイス側に次の不具合が見つかり、上記のリポジトリで直しました。
+During the tests these device-side bugs were found and fixed in the repository above:
 
-- フラッシュの値を `const ... = {0}` の配列から読んでいたため、コンパイラが読み出しを 0 に置き換え、起動のたびに nonce が 0 から始まっていた。
-- 返信に `key0c20=` がないと、受信を待ち続けて止まっていた。
-- 接続できないと、そのまま止まっていた。失敗したときに送り直す処理を加えた。
+- The flash values were read from a `const ... = {0}` array, so the compiler replaced the reads with 0 and the nonce started from 0 at every boot.
+- With no `key0c20=` in the reply, the device kept waiting and hung.
+- When it could not connect, it stopped there. Resending on failure was added.

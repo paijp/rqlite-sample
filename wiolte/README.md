@@ -1,82 +1,82 @@
-# Wio LTE からの書き込みのサンプル
+# Writing from a Wio LTE
 
-Wio LTE(SORACOM の SIM)から SORACOM Beam を通して、アプリ用クラスタ(t1)にレコードを書き込むサンプルです。
-サーバが1台止まっても別のサーバに書き込み、送り直しても二重に書き込まないようにしています。
+A sample that writes records from a Wio LTE (with a SORACOM SIM) through SORACOM Beam to the app cluster (t1).
+If one server stops, the record goes to another server, and resending never writes it twice.
 
-| ファイル | 役割 |
+| File | Role |
 |---|---|
-| `OtaFailover.ino` | デバイスのスケッチ。[paijp/wiolte](https://github.com/paijp/wiolte) の WioOTA(OTA 更新)の例をもとにしています |
-| `WioOTA-timeout.patch` | WioOTA に応答待ちの時間を設定する `setTimeout()` を足す変更(paijp/wiolte に対して当てる) |
-| `wiorec` | サーバ側の受け口(Python、標準ライブラリのみ)。各ホストで動かし、nginx から unix ソケットで受ける |
-| `wiorec.service` | `wiorec` の systemd ユニット |
+| `OtaFailover.ino` | Device sketch, based on the WioOTA (OTA update) example of [paijp/wiolte](https://github.com/paijp/wiolte) |
+| `WioOTA-timeout.patch` | Adds `setTimeout()` to WioOTA to set the reply timeout (apply to paijp/wiolte) |
+| `wiorec` | Server side (Python, standard library only). Runs on each host and is reached from nginx over a unix socket |
+| `wiorec.service` | systemd unit for `wiorec` |
 
-ビルドの環境と OTA の仕組みは paijp/wiolte を参照してください。
+For the build environment and how OTA works, see paijp/wiolte.
 
-## 経路
+## Routing
 
-デバイスは実際のサーバを知りません。送り先は SORACOM Beam の HTTP エントリポイントで、転送先は SORACOM のコンソールで決めます。
-スケッチの `BEAT_SLOTS` で、2つの方式を選べます。
+The device does not know the real servers. It sends to a SORACOM Beam HTTP entry point, and the destination is set in the SORACOM console.
+The sketch's `BEAT_SLOTS` chooses between two methods.
 
-### 1つの入口(既定、`BEAT_SLOTS 0`)
+### One entry point (default, `BEAT_SLOTS 0`)
 
-| デバイスが送る先 | Beam の転送先 | DNS |
+| Device sends to | Beam forwards to | DNS |
 |---|---|---|
-| `http://beam.soracom.io:8888/s` | `https://app.<ゾーン>:443` | app → 全ホスト(ラウンドロビン) |
+| `http://beam.soracom.io:8888/s` | `https://app.<zone>:443` | app → every host (round robin) |
 
-- Beam は要求ごとに、名前が返すアドレスの1つを選びます(実測では、決まった順ではなくばらばらでした)。
-- 選んだサーバが止まっていても、Beam は別のサーバを試さず 502 を返します(RST なら約0.2秒)。
-  デバイスは2xx でなければ、**同じ値・同じ内容**で `BEAT_TRIES`(4)回まで送り直します。送り直しは、また別のサーバに当たります。
-- 書き込みができるのは過半数のノードが動いているときなので、そのとき1回の送信が正常なサーバに当たる確率は 1/2 より大きくなります
-  (3台で1台停止なら 2/3、4回とも外れるのは約1%)。
-- 負荷は自然にサーバに散ります。止まったサーバを DNS から外せば、外れること自体がなくなります。
+- Beam picks one of the name's addresses for each request (measured: not in a fixed order, but varied).
+- If the chosen server is down, Beam does not try another one; it returns 502 (about 0.2 s on RST).
+  On anything but 2xx the device resends **the same value and content**, up to `BEAT_TRIES` (4) times. Each resend may hit another server.
+- Writes are only possible while the majority of nodes run, so each attempt then hits a healthy server with a probability above 1/2
+  (2/3 with 1 of 3 hosts down; about 1% for all 4 attempts to miss).
+- Load spreads over the servers by itself. Removing a stopped server from DNS removes the misses altogether.
 
-### スロット(`BEAT_SLOTS 3` など)
+### Slots (`BEAT_SLOTS 3` etc.)
 
-| デバイスが送る先 | Beam の転送先 | DNS |
+| Device sends to | Beam forwards to | DNS |
 |---|---|---|
-| `http://beam.soracom.io:8888/s0` | `https://n0.<ゾーン>:443` | n0 → host1 |
-| `http://beam.soracom.io:8888/s1` | `https://n1.<ゾーン>:443` | n1 → host2 |
-| `http://beam.soracom.io:8888/s2` | `https://n2.<ゾーン>:443` | n2 → host3 |
+| `http://beam.soracom.io:8888/s0` | `https://n0.<zone>:443` | n0 → host1 |
+| `http://beam.soracom.io:8888/s1` | `https://n1.<zone>:443` | n1 → host2 |
+| `http://beam.soracom.io:8888/s2` | `https://n2.<zone>:443` | n2 → host3 |
 
-- 最初のスロットは `IMEI % BEAT_SLOTS` です(デバイスをサーバに散らすため)。
-- 2xx が返ったスロットを使い続けます。それ以外(Beam の 400、5xx、接続の失敗、応答待ちの時間切れ)なら次のスロットへ移ります。
-- 電源が入っている間は、元のスロットに定期的に戻ることはしません。障害が解けたとき、デバイスが一斉に戻って負荷が集中するのを避けるためです。
-- Beam がアドレスをどう選ぶかに頼らず、止まったサーバから確実に離れます。コンソールだけで、スロットの向き先を別のサーバに変えられます。
-- 各サーバの証明書には `nN` の名前も入れておきます。
+- The first slot is `IMEI % BEAT_SLOTS` (to spread devices over the servers).
+- The device keeps using a slot that returned 2xx. On anything else (Beam's 400, 5xx, a failed connection, a reply timeout) it moves to the next slot.
+- While powered, it never moves back to its original slot by itself. This avoids all devices moving back at once and piling load on one server when a failure ends.
+- It leaves a stopped server reliably, without relying on how Beam picks addresses. A slot can be pointed at another server from the console alone.
+- Put the `nN` names into each server's certificate too.
 
-### 共通
+### Both
 
-- 応答待ちは5秒(`tmo <秒>` で変更可)です。サーバが黙って止まったときは、ソケットを閉じる時間を含めて約15秒で次の送信に移ります。
-- ブラウザなどは、ラウンドロビンの名前(例:`app.<ゾーン>`)を使います。
+- The reply timeout is 5 s (change with `tmo <seconds>`). When a server stops silently, the device moves on to the next send in about 15 s, including the time to close the socket.
+- Browsers and other clients use the round-robin name (e.g. `app.<zone>`).
 
-## 冪等性(送り直しても、遅れて届いても二重に書かない)
+## Idempotency (no double writes on resends or late arrivals)
 
-サーバは、デバイスごとに**増え続ける値**(カウンタ)を持ちます。デバイスは、前回サーバから受け取った値を付けて送るだけです(時計も保存も不要)。
+The server keeps an **ever-increasing value** (a counter) per device. The device only sends back the value it last got from the server (no clock, no storage needed).
 
-デバイスは `POST /` で `<値> <IMEI> <内容>` を送ります。
+The device sends `<value> <IMEI> <content>` with `POST /`.
 
-| 送られてきた値 | サーバの判断 | 処理と応答 |
+| Value received | Server's view | Action and reply |
 |---|---|---|
-| `0` | あいさつ(内容は `boot` か `resync`)。データは載せない | **何も書かない**。いまの値を読んで `<いまの値> hello` を返す(書き込んだことのないデバイスには 1)。必要なら、初期化の指示などの固定の内容もここで返す |
-| いまの値 | 新規 | 1つのトランザクションで、値が一致するときだけレコードを書き、値を1増やす。`<次の値> ok <レコード番号>` |
-| いまの値 − 1 で、内容も前回と同じ | 送り直し | 書かずに、前回の応答をそのまま返す |
-| それ以外(古い値、進みすぎた値、内容が違う) | 遅れて届いた要求、または同じ IMEI を名乗る別のデバイス | 書かずに 409 |
+| `0` | Hello (content `boot` or `resync`). Carries no data | **Writes nothing**. Reads the current value and returns `<current value> hello` (1 for a device that never wrote). Fixed content such as setup instructions can be returned here if needed |
+| current value | new | In one transaction, writes the record and increments the value only if the value still matches. `<next value> ok <record number>` |
+| current value − 1, with the same content as last time | resend | Writes nothing and returns the previous reply as it was |
+| anything else (old value, value too far ahead, different content) | a late request, or another device using the same IMEI | Writes nothing, 409 |
 
-- デバイスは、起動後にまず `0`(`boot`)で値をもらいます。2xx が返らなかったデータは、**同じ値・同じ内容のまま**送り直します(別のサーバに届く場合も同じ)。
-- 409 を受け取ったら、`0`(`resync`)で値をもらい直し、保留中の内容を送り直します。409 は「書いていない」という意味なので、二重にはなりません。
-- `0` は読むだけなので、繰り返し届いても、遅れて届いても、何も変わりません。値を進めるのはデータの書き込みだけです。
-- 値はリセットしません。どれだけ遅れて届いた要求も、値が古いので書き込まれません。
-- 2台のサーバに同じ要求が同時に届いても、トランザクションの条件で片方だけが書き込み、もう片方は送り直しと判断します。
-- `0` への応答には、固定の内容だけでなく、そのときの状態(設定や指示など)を返しても構いません。サーバ側で何も書き換えなければ、`0` はいつ何回届いても害がありません。
-  ただし `0` は送り直されることがあり、デバイスは同じ指示や、少し前の状態を複数回受け取ることがあります。デバイスは、それを何回受け取っても害がないように作ってください
-  (例:「設定をこの値にする」は何回実行しても同じなのでよい。「回数を1増やす」のように受け取るたびに結果が変わるものは避ける)。
-- これは正しいデバイスの送り直しと遅れを正しく扱うための仕組みで、**認証ではありません**。同じ IMEI を名乗る相手は `0` から値を得て書き込めます(下の試験で確認)。
-  なりすましや再送攻撃を防ぐには、Beam の署名、または共有鍵による認証を別に使ってください。
+- After boot, the device first gets the value with `0` (`boot`). Data that got no 2xx is resent **with the same value and content** (also when it reaches another server).
+- On 409, it gets the value again with `0` (`resync`) and resends the pending content. 409 means "not written", so nothing is doubled.
+- `0` only reads, so repeated or late `0`s change nothing. Only writing data advances the value.
+- The value is never reset. However late a request arrives, its value is old and it is not written.
+- If the same request reaches two servers at once, the transaction's condition lets only one write; the other sees it as a resend.
+- The reply to `0` may carry the current state (settings, instructions) as well as fixed content. As long as the server changes nothing, `0` is harmless whenever and however often it arrives.
+  But `0` may be resent, and the device may receive the same instruction, or a slightly old state, more than once. Make the device handle that safely
+  (e.g. "set this setting to X" is fine to repeat; avoid things like "add 1 to a count" whose result changes each time).
+- This mechanism handles resends and delays of a well-behaved device; **it is not authentication**. Anyone using the same IMEI can get the value with `0` and write (confirmed in the tests below).
+  To prevent impersonation and replay, use Beam's signature or shared-key authentication in addition.
 
-IMEI は、Beam が `X-Soracom-Imei` ヘッダを付ける設定ならそれを使い、なければ本文から取ります。
-実際の運用では、Beam の署名ヘッダを確かめるなどして、なりすましを防いでください。
+The IMEI is taken from the `X-Soracom-Imei` header when Beam is set to add it, otherwise from the body.
+In real use, prevent impersonation, for example by checking Beam's signature header.
 
-## サーバ側の設定
+## Server setup
 
 ```sh
 install -m 0755 wiolte/wiorec /usr/local/sbin/
@@ -89,46 +89,46 @@ X
 systemctl enable --now wiorec
 ```
 
-nginx(アプリ用の `server` ブロック):
+nginx (in the app's `server` block):
 
 ```nginx
 location = / { proxy_pass http://unix:/run/wiorec/wiorec.sock:/; }
 ```
 
-nginx をコンテナで動かす場合は、ソケットをコンテナにマウントしているディレクトリに置きます(例:`SOCK=/etc/rqapp/wiorec/wiorec.sock`)。
-設定ファイルを1つだけマウントしている場合、`sed -i` などでファイルを置き換えると、コンテナからは古い内容が見えたままになります。
-書き換えたらコンテナを再起動してください。
+When nginx runs in a container, put the socket in a directory mounted into the container (e.g. `SOCK=/etc/rqapp/wiorec/wiorec.sock`).
+If a single configuration file is mounted, replacing it (e.g. with `sed -i`) leaves the container seeing the old content.
+Restart the container after editing.
 
-テーブル(初回起動時に作ります):`wio_dev`(デバイスごとのいまの値、前回の応答と内容)、`wio_rec`(書き込んだレコード)。
+Tables (created at first start): `wio_dev` (per device: current value, previous reply and content), `wio_rec` (written records).
 
-## 試験(3台、実機)
+## Tests (3 hosts, real device)
 
-試験用に、`FAULT` に指定したファイルでサーバに障害を起こさせます(`500`、`500after`、`drop`、`slow <秒>`)。
+For the tests, the server can be made to fail through the file named in `FAULT` (`500`, `500after`, `drop`, `slow <seconds>`).
 
-1つの入口(10秒ごとに送信):
+One entry point (a send every 10 s):
 
-| 試験 | 結果 |
+| Test | Result |
 |---|---|
-| 全台動作中 | Beam は要求ごとにサーバを選んだ(例:host1, host1, host2, host3, host1, host2, ...) |
-| 1台の t1 を約100秒止める | その間の11回のうち2回がそのホストに当たって 502、同じ内容の送り直しで別のホストに書き込まれた。値は連続し、取りこぼし・二重の書き込みなし |
+| All hosts up | Beam picked a server per request (e.g. host1, host1, host2, host3, host1, host2, ...) |
+| Stop t1 on one host for about 100 s | 2 of the 11 sends in that time hit that host and got 502; the resend with the same content was written on another host. Values contiguous, nothing lost or doubled |
 
-スロット:
+Slots:
 
-| 試験 | 結果 |
+| Test | Result |
 |---|---|
-| 3台とも 500(書き込む前) | 3回とも、同じ値・同じ内容で送り直した。障害を解いた後、1回だけ書き込まれた |
-| 使っているサーバだけ 500after(書き込んだ後に 500) | 次のスロットへ移って同じ値で送り直し、送り直しと判断されて前回と同じ応答。二重の書き込みなし |
-| 使っているサーバだけ drop(応答せずに切断) | nginx が 502、次のスロットで1回だけ書き込まれた |
-| 使っているサーバだけ slow 30(30秒待ってから処理) | 約15秒で時間切れ、次のスロットで書き込み。遅れた要求は、値が進んだ後に届いて 409、書き込まれなかった |
-| 使っているサーバの t1 を止める | rqguard がそのホストの Web を RST にし、Beam が 502。次のスロットで1回だけ書き込まれた |
-| 同じ要求を3台に同時に送る(curl、3回) | 毎回、1台だけが書き込み、2台は送り直しと判断した |
-| `0` の繰り返し、古い値、進みすぎた値(curl) | `0` は値を変えずに返すだけ。古い値と進みすぎた値は 409 |
-| 別の送信元が、デバイスと同じ IMEI・同じ値で先に書き込む | デバイスの要求は内容が違うので 409、`resync` で値をもらい直して書き込んだ。両方とも1回ずつ記録された |
+| All 3 return 500 (before writing) | All 3 attempts resent the same value and content. Written exactly once after the fault was removed |
+| Only the server in use returns 500after (500 after writing) | Moved to the next slot and resent the same value; seen as a resend and got the previous reply. Nothing doubled |
+| Only the server in use drops (disconnects without a reply) | nginx 502; written exactly once on the next slot |
+| Only the server in use is slow 30 (waits 30 s before processing) | Timed out in about 15 s, written on the next slot. The late request arrived after the value had advanced and got 409; not written |
+| Stop t1 on the server in use | rqguard RSTs that host's web and Beam returns 502. Written exactly once on the next slot |
+| Send the same request to all 3 at once (curl, 3 times) | Each time only one host wrote; the other two saw a resend |
+| Repeated `0`, old value, value too far ahead (curl) | `0` only returns the value without changing it. Old and too-far-ahead values get 409 |
+| Another sender writes first with the device's IMEI and value | The device's request had different content and got 409; it resynced with `resync` and wrote. Both were recorded once |
 
-これまでに試した方式と結果:
+Methods tried before, and what happened:
 
-- **種別 0→1→2→1→2 を交互に使う方式**:20秒の遅れで、遅れた要求があとから書き込まれ、二重の書き込みと、次の要求の取りこぼしが起きました。
-  種別が2つしかないため、一周遅れの要求を区別できないのが原因です。
-- **カウンタ方式で、送り直しを値だけで判断した版**:同じ値で別の内容が先に書かれると、デバイスの内容が送り直しとみなされ、記録されませんでした。
-  内容も比べるようにして直しました。
-- いまの方式(上の表)では、どの試験でも二重の書き込みも取りこぼしもありませんでした。
+- **Alternating kinds 0→1→2→1→2**: with a 20 s delay, a late request was written afterwards, causing a double write and the loss of the next request.
+  With only two kinds, a request one round late cannot be told apart.
+- **Counter, resend judged by the value only**: when different content was written first with the same value, the device's content was taken as a resend and not recorded.
+  Fixed by also comparing the content.
+- With the current method (table above), no test produced a double write or a loss.
