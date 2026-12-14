@@ -3,7 +3,7 @@
 # Every INTERVAL seconds: read the zones from rqlite (weak read: needs a leader),
 # render, and when the text changed, check it, replace the file atomically and
 # reload that zone. When the cluster cannot answer, the old file stays served.
-import grp, json, os, subprocess, sys, time
+import shutil, grp, json, os, subprocess, sys, time
 INTERVAL = int(os.environ.get("INTERVAL", "20"))
 DIR = "/var/named/rq"                 # zone files written here (one per zone)
 CONF = "/etc/named/rqzones.conf"      # generated zone list, included from named.conf
@@ -73,6 +73,8 @@ def once():
     keep = {n for n in listed if n in {z["name"] for z in zones} and os.path.exists(f"{DIR}/{n}.zone")}
     write_conf(good | keep)
 
+os.makedirs(DIR, mode=0o750, exist_ok=True)
+shutil.chown(DIR, group="named")
 while True:
     try: once()
     except Exception as e: log("skip:", e)
