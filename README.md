@@ -1,4 +1,4 @@
-# rqlite-sample
+# rqlite-web-dns-on-vps
 
 rqlite を複数の VPS で冗長化し、1台から始めて台数を増やせる構成のサンプルです。
 各ホストには、アプリ(DNS ラウンドロビン)、権威 DNS、rqlite が同居します。
@@ -81,6 +81,7 @@ c20rec/     デバイスのサンプル(共有鍵の暗号、平文の HTTP)
 | `scripts/rqsys` | ホストの root から sys クラスタの HTTP API(pod 内の 4001)を呼ぶ |
 | `scripts/rqzone-export` | sys クラスタの `zone` と `rr` 表から named のゾーンファイルとゾーン一覧を生成(60秒ごと) |
 | `scripts/rqacme-hook` | certbot の DNS-01 用のフック。TXT を sys クラスタに書き、全 NS に反映されるまで待つ。発行した証明書を `cert` 表に保存 |
+| `scripts/rqcert-renew` | sys クラスタのリーダーのホストだけが、期限の近い証明書を certbot で更新する(どのホストの `/etc/letsencrypt` にも頼らない) |
 | `scripts/rqcert-export` | `cert` 表の証明書を各ホストの `/etc/rqcert/<名前>/` に書き出し、変わったら `RELOAD` を実行 |
 | `scripts/rqpeers-export` | (選択、既定は無効)sys クラスタの `peer` 表から、シリアルが新しいときだけ relay の peers を書き出す(30秒ごと) |
 | `scripts/rqpeers` | sys クラスタの `peer` 表を編集する(`list`、`add`、`del`) |
@@ -242,6 +243,7 @@ rqlite は pod の中だけで待ち受け、ホストの外にも中にもポ�
 | `rqguard` | アプリ用クラスタにリーダーがいない間、Web のポートに RST を返す | `/etc/rqguard.env`:`ALLOW="<相手ホストの IP>, <管理用の接続元>"` |
 | `rqzone-export` | sys クラスタからゾーンファイルを書き出す | `/etc/rqlite/rqzone-export.env`(任意) |
 | `rqcert-export` | sys クラスタから証明書を書き出し、変わったら `RELOAD` を実行 | `/etc/rqlite/rqcert-export.env`:`RELOAD="systemctl reload nginx"` |
+| `rqcert-renew`(timer) | 1日2回。sys のリーダーのホストだけが、残り30日を切った証明書を更新する。どのホストでも、残り14日を切ると失敗(`systemctl --failed` に出る) | `/etc/rqlite/rqcert-renew.env`(任意):`EMAIL=`、`RENEW_DAYS=30`、`WARN_DAYS=14` |
 | `rqpeers-export` | (任意)peers を sys クラスタから書き出す。`/etc/rqrelay/peers-from-db` がなければ起動しない | なし |
 | `rqrelay-nft` | (必要な場合だけ)下記参照 | `/etc/rqrelay/nft.env` |
 
@@ -298,7 +300,26 @@ certbot certonly --manual --preferred-challenges dns \
 ```
 
 発行された証明書と鍵は `cert` 表に入り、各ホストの `rqcert-export` が `/etc/rqcert/app.example.org/` に書き出して nginx を再読み込みします。
-更新(`certbot renew`)も、実行するのは1台だけで十分です。
+### 証明書の更新(`rqcert-renew`)
+
+更新は、certbot の `renew` やそのタイマーではなく、`rqcert-renew.timer` で行います。全ホストで有効にします。
+
+```sh
+systemctl disable --now certbot-renew.timer   # パッケージが入れるタイマー。使わない
+systemctl enable --now rqcert-renew.timer
+rqcert-renew --dry-run                         # リーダーのホストで:ステージング環境で試す
+```
+
+- 動くのは、sys クラスタのリーダーになっているホストだけです。どのホストが残っていても、過半数が動いていれば、1台が更新します。
+- 更新する名前は `cert` 表の証明書から読み、certbot のアカウントもなければその場で作ります。
+  そのため、最初に発行したホストを外しても更新は続きます。certbot は**全ホストに**入れておきます。
+- 期限の近い証明書があると、全ホストで `rqcert-renew.service` が失敗します。更新が止まっていることに気づけます。
+- DNS-01 のフック(`rqacme-hook auth`)は、応答する NS がすべて TXT を返すまで待ちます。止まっていて応答しない NS は待ちません。
+
+**試験**:最初に発行したホストとは別の、certbot の状態を持たないホストがリーダーのときに、`--dry-run` と実際の更新の両方が通りました。
+新しい証明書は表を経由して3台すべてに配られました。
+certbot のないホストがリーダーのときは、`this host is the sys leader but has no certbot` で失敗し、ほかのホストは何もしませんでした。
+メモリが 512MB 程度のホストでは、EPEL からの `dnf install certbot` がメモリ不足で止まることがありました。
 
 nginx の設定は `examples/nginx-rqrelay.conf`(ホスト間の通信)と `examples/nginx-app.conf`(アプリ)を参照してください。
 
@@ -310,12 +331,12 @@ nginx の設定は `examples/nginx-rqrelay.conf`(ホスト間の通信)と `exam
 
 ```sh
 # root で。podman と golang、git は OS のパッケージから
-git clone https://github.com/paijp/rqlite-sample /usr/local/src/rqlite-sample
-cd /usr/local/src/rqlite-sample
+git clone https://github.com/paijp/rqlite-web-dns-on-vps /usr/local/src/rqlite-web-dns-on-vps
+cd /usr/local/src/rqlite-web-dns-on-vps
 (cd rqrelay && go build -o /usr/local/bin/rqrelay .)
 install -m 0755 scripts/rqsys scripts/rqguard scripts/rqzone-export scripts/rqcert-export \
-  scripts/rqacme-hook scripts/rqpeers scripts/rqpeers-export scripts/rqrelay-nft /usr/local/sbin/
-install -m 0644 systemd/*.service /etc/systemd/system/
+  scripts/rqcert-renew scripts/rqacme-hook scripts/rqpeers scripts/rqpeers-export scripts/rqrelay-nft /usr/local/sbin/
+install -m 0644 systemd/*.service systemd/*.timer /etc/systemd/system/
 useradd -r -s /sbin/nologin rqrelay
 install -d -m 0750 -g rqrelay /etc/rqrelay
 install -d /etc/rqlite

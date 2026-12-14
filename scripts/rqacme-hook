@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # rqacme-hook: certbot hooks that keep ACME data in the system cluster (test version).
 #   rqacme-hook auth     --manual-auth-hook:    add _acme-challenge TXT, bump the serial,
-#                                               wait until every NS of the zone serves it
+#                                               wait until every NS that answers serves it
 #   rqacme-hook cleanup  --manual-cleanup-hook: remove that TXT, bump the serial
 #   rqacme-hook deploy   --deploy-hook:         store the issued chain and key in table cert
 # Every host's rqcert-export then writes the files; rqzone-export writes the zone.
@@ -56,14 +56,19 @@ def main():
                     zone, rel, f'"{token}"'], bump])
     addrs = ns_addrs(zone)
     fqdn = "_acme-challenge." + domain
-    for _ in range(36):                 # up to 3 minutes
+    for _ in range(36):                 # up to about 3-4 minutes
         time.sleep(5)
-        ok = [a for a in addrs if f'"{token}"' in subprocess.run(
-            ["dig", "+norec", "+short", "TXT", fqdn, "@" + a],
-            capture_output=True, text=True).stdout.split()]
-        if len(ok) == len(addrs):
-            print(f"{fqdn}: served by all of {addrs}")
+        ok, down = [], []
+        for a in addrs:
+            r = subprocess.run(["dig", "+norec", "+time=2", "+tries=1", "+short", "TXT", fqdn, "@" + a],
+                               capture_output=True, text=True)
+            if r.returncode == 9: down.append(a)        # no answer at all: host is down
+            elif f'"{token}"' in r.stdout.split(): ok.append(a)
+        # A stopped host does not answer; resolvers then ask the other NS. Wait only for
+        # the NS that answer, but never accept a stale answer from a running one.
+        if ok and len(ok) + len(down) == len(addrs):
+            print(f"{fqdn}: served by {ok}" + (f", not answering: {down}" if down else ""))
             return
-    sys.exit(f"{fqdn}: only {ok} of {addrs} serve the token")
+    sys.exit(f"{fqdn}: only {ok} of {addrs} serve the token (not answering: {down})")
 
 main()

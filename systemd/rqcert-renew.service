@@ -1,0 +1,10 @@
+[Unit]
+Description=rqcert-renew (renews certificates in the sys cluster; acts only on the sys leader)
+After=network-online.target rqlite@sys.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# EMAIL=you@example.org  RENEW_DAYS=30  WARN_DAYS=14
+EnvironmentFile=-/etc/rqlite/rqcert-renew.env
+ExecStart=/usr/local/sbin/rqcert-renew

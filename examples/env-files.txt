@@ -31,3 +31,8 @@ RELOAD="systemctl reload nginx"
 TABLE="inet filter"
 WEB=web
 LISTEN_IP=10.88.0.1
+
+# /etc/rqlite/rqcert-renew.env   (optional; every host)
+#EMAIL=you@example.org
+#RENEW_DAYS=30
+#WARN_DAYS=14

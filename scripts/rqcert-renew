@@ -1,0 +1,66 @@
+#!/usr/bin/python3
+# rqcert-renew: renew the certificates kept in the system cluster's table cert.
+# Run it on every host (rqcert-renew.timer). Only the host whose sys node is the raft
+# leader does anything, so exactly one host renews, whichever hosts are left.
+# Nothing depends on that host's /etc/letsencrypt: the names come from the stored
+# certificate, and certbot registers an account on first use.
+#   rqcert-renew            renew what expires within RENEW_DAYS (default 30)
+#   rqcert-renew --dry-run  same, against the staging server, for every certificate
+#   rqcert-renew --force    renew every certificate now
+# Every host also warns (exit 1, visible in systemctl --failed) when a certificate
+# expires within WARN_DAYS (default 14): the renewing host is then not doing its job.
+# Environment (/etc/rqlite/rqcert-renew.env): EMAIL=, RENEW_DAYS=, WARN_DAYS=
+import json, os, shutil, subprocess, sys, tempfile, time
+
+HOOK = "/usr/local/sbin/rqacme-hook"
+RENEW = int(os.environ.get("RENEW_DAYS", "30"))
+WARN = int(os.environ.get("WARN_DAYS", "14"))
+dry, force = "--dry-run" in sys.argv, "--force" in sys.argv
+
+def rqsys(*args):
+    out = subprocess.run(["/usr/local/sbin/rqsys", *args], capture_output=True, text=True, timeout=15)
+    if out.returncode: sys.exit(f"rqsys: {out.stderr.strip()}")
+    return json.loads(out.stdout)
+
+def cert_info(pem):
+    """(seconds left, [names]) of the first certificate in a chain."""
+    with tempfile.NamedTemporaryFile("w", suffix=".pem") as f:
+        f.write(pem); f.flush()
+        end = subprocess.run(["openssl", "x509", "-noout", "-enddate", "-in", f.name],
+                             capture_output=True, text=True, check=True).stdout
+        san = subprocess.run(["openssl", "x509", "-noout", "-ext", "subjectAltName", "-in", f.name],
+                             capture_output=True, text=True, check=True).stdout
+    left = int(subprocess.run(["date", "-d", end.split("=", 1)[1].strip(), "+%s"],
+                              capture_output=True, text=True, check=True).stdout) - time.time()
+    names = [n.strip()[4:] for n in san.replace("\n", ",").split(",") if n.strip().startswith("DNS:")]
+    return left, names
+
+rows = rqsys("query", '[["SELECT name, fullchain FROM cert ORDER BY name"]]')["results"][0]
+certs = [dict(zip(rows["columns"], v)) for v in rows.get("values", [])]
+leader = rqsys("status")["store"]["raft"]["state"] == "Leader"
+bad = 0
+for c in certs:
+    left, names = cert_info(c["fullchain"])
+    days = left / 86400
+    if days < WARN:
+        print(f"WARNING {c['name']}: expires in {days:.1f} days", file=sys.stderr)
+        bad = 1
+    if not leader or not (dry or force or days < RENEW):
+        continue
+    if not shutil.which("certbot"):
+        print(f"ERROR {c['name']}: this host is the sys leader but has no certbot", file=sys.stderr)
+        bad = 1
+        continue
+    print(f"{c['name']}: {days:.1f} days left, renewing {names}{' (dry run)' if dry else ''}")
+    cmd = ["certbot", "certonly", "--non-interactive", "--agree-tos",
+           "--manual", "--preferred-challenges", "dns",
+           "--manual-auth-hook", f"{HOOK} auth", "--manual-cleanup-hook", f"{HOOK} cleanup",
+           "--deploy-hook", f"{HOOK} deploy", "--cert-name", c["name"]]
+    cmd += ["--email", os.environ["EMAIL"]] if os.environ.get("EMAIL") else ["--register-unsafely-without-email"]
+    cmd += ["--dry-run"] if dry else ["--force-renewal"]
+    for n in names: cmd += ["-d", n]
+    if subprocess.run(cmd).returncode:
+        print(f"ERROR {c['name']}: certbot failed", file=sys.stderr)
+        bad = 1
+if not leader: print("not the sys leader: nothing to renew here")
+sys.exit(bad)
