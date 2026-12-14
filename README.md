@@ -4,8 +4,10 @@ rqlite を複数の VPS で冗長化し、1台から始めて台数を増やせ�
 各ホストには、アプリ(DNS ラウンドロビン)、権威 DNS、rqlite が同居します。
 1台のホストに複数のアプリと複数のクラスタを置けます。
 
-> **現状**:試作の成果物をそのまま置いた段階です。試験用のドメインが残っており、
-> 起動の自動化(systemd 化)もまだです。構造の確認用です。
+> **現状**:3台の VPS で試験した構成です。起動はすべて systemd で自動化しています。
+> 例の値は、IP が `192.0.2.x`(文書用のアドレス)、ドメインが `example.org`、ホスト名が `host1`〜`host3` です。
+> 自分の値に置き換えて使ってください。スクリプトには `(test version)` と書いたものがあります。
+> 実際に運用する前に、自分の環境で試験してください。
 
 ## 特徴:ノード間通信(4002)を 443 で受け、公開鍵で相手を確認する
 
@@ -65,8 +67,11 @@ rqlite は同期し、そこから配られるゾーンファイルや証明書�
 
 ```
 rqrelay/    ホスト間で rqlite の raft 通信(4002)を運ぶ Go のプログラム(標準ライブラリのみ)
-systemd/    rqlite のノードを起動する systemd ユニット(クラスタごとに rqlite@<クラスタ名>)
-scripts/    試験用のスクリプト(下表)
+systemd/    systemd のユニット(rqlite はクラスタごとに rqlite@<クラスタ名>)
+scripts/    DNS・証明書・peers・rqguard などのスクリプト(下表)
+examples/   nginx と各設定ファイルの例
+wiolte/     デバイスのサンプル(Wio LTE、SORACOM Beam 経由)
+c20rec/     デバイスのサンプル(共有鍵の暗号、平文の HTTP)
 ```
 
 | ファイル | 役割 |
@@ -81,6 +86,8 @@ scripts/    試験用のスクリプト(下表)
 | `scripts/rqpeers` | sys クラスタの `peer` 表を編集する(`list`、`add`、`del`) |
 | `scripts/rqguard` | アプリ用クラスタ(例:t1)が不健全なとき、Web のポートへの新しい接続に RST を返す。クライアント(ブラウザなど)に次の IP を試させるため |
 | `wiolte/` | Wio LTE から SORACOM Beam 経由で t1 に書き込むサンプル(デバイスのスケッチとサーバ側の受け口)。`wiolte/README.md` 参照 |
+| `c20rec/` | TLS を使えないデバイス(PIC32MX と WROOM-02)から、共有鍵の暗号で t1 に書き込むサンプル(サーバ側の受け口)。`c20rec/README.md` 参照 |
+| `examples/` | nginx の設定例(`nginx-rqrelay.conf`、`nginx-app.conf`)と、各設定ファイルの例(`env-files.txt`) |
 | `scripts/rstserver.py` | 試験用。接続のいろいろな段階で RST を返すサーバ |
 
 ## インターフェース(rqlite のノード1つあたり)
@@ -249,6 +256,52 @@ Web コンテナは `podman update --restart always <コンテナ名>` とし、
 試験(3台):全部をこの形に移したあと、**3台を同時に再起動**しました。何も手を加えずに約2分で、
 sys・t1 とも全ノード正常、ラウンドロビンの名前と各ノードの名前(3つ)の HTTPS がすべて 200 に戻りました。
 
+## DNS と証明書(sys クラスタ)
+
+権威 DNS(named)のゾーンと、Web の証明書を sys クラスタに置き、各ホストに書き出します。
+
+表(sys クラスタ。`cert` と `peer` はスクリプトが作ります):
+
+```sql
+CREATE TABLE zone (name TEXT PRIMARY KEY, serial INTEGER NOT NULL, ttl INTEGER NOT NULL,
+  mname TEXT NOT NULL, rname TEXT NOT NULL, refresh INTEGER NOT NULL, retry INTEGER NOT NULL,
+  expire INTEGER NOT NULL, minimum INTEGER NOT NULL);
+CREATE TABLE rr (id INTEGER PRIMARY KEY, zone TEXT NOT NULL REFERENCES zone(name),
+  name TEXT NOT NULL, type TEXT NOT NULL, ttl INTEGER, data TEXT NOT NULL);
+```
+
+ゾーンの例(`rqsys execute '[...]'` で入れる):
+
+```sql
+INSERT INTO zone VALUES ('example.org', 2026010101, 300, 'ns1.example.org.', 'hostmaster.example.org.', 3600, 600, 604800, 60);
+INSERT INTO rr (zone, name, type, data) VALUES
+  ('example.org', '@', 'NS', 'ns1.example.org.'), ('example.org', '@', 'NS', 'ns2.example.org.'),
+  ('example.org', '@', 'NS', 'ns3.example.org.'),
+  ('example.org', 'ns1', 'A', '192.0.2.1'), ('example.org', 'ns2', 'A', '192.0.2.2'), ('example.org', 'ns3', 'A', '192.0.2.3'),
+  ('example.org', 'app', 'A', '192.0.2.1'), ('example.org', 'app', 'A', '192.0.2.2'), ('example.org', 'app', 'A', '192.0.2.3'),
+  ('example.org', 'n0', 'A', '192.0.2.1'), ('example.org', 'n1', 'A', '192.0.2.2'), ('example.org', 'n2', 'A', '192.0.2.3');
+```
+
+- `rr` を変えたら、同じトランザクションで `zone.serial` を上げます(セカンダリを使う場合のため)。
+- `rqzone-export` は、`/var/named/rq/` にゾーンファイルを、`/etc/named/rqzones.conf` にゾーン一覧を書きます。
+  named.conf に `include "/etc/named/rqzones.conf";` を足してください。`named-checkzone` を通らないゾーンは一覧に載せません。
+- `app` の TTL は短く(例:30〜60秒)しておくと、止まったホストを外したときに早く反映されます。
+
+証明書(Let's Encrypt の DNS-01)は、どれか1台で certbot を実行します。TXT は sys クラスタ経由で全ホストの named に配られます。
+
+```sh
+certbot certonly --manual --preferred-challenges dns \
+  --manual-auth-hook '/usr/local/sbin/rqacme-hook auth' \
+  --manual-cleanup-hook '/usr/local/sbin/rqacme-hook cleanup' \
+  --deploy-hook '/usr/local/sbin/rqacme-hook deploy' \
+  --cert-name app.example.org -d app.example.org -d n0.example.org -d n1.example.org -d n2.example.org
+```
+
+発行された証明書と鍵は `cert` 表に入り、各ホストの `rqcert-export` が `/etc/rqcert/app.example.org/` に書き出して nginx を再読み込みします。
+更新(`certbot renew`)も、実行するのは1台だけで十分です。
+
+nginx の設定は `examples/nginx-rqrelay.conf`(ホスト間の通信)と `examples/nginx-app.conf`(アプリ)を参照してください。
+
 ## 1台から始める・ホストを足す
 
 ここでは例として、ホストの IP を `192.0.2.1`、`192.0.2.2`、`192.0.2.3` とします。
@@ -319,9 +372,15 @@ systemctl enable --now rqrelay-helper rqrelay-relay rqlite@sys
 | host1 を足して3台に。最初の host2 の `JOIN` をほかの2台に変えてから host2 を止める | 書き込めた。host2 を起動し直すと最新の内容に追いついた |
 | host2 を sys・t1・demo から外し、rqrelay・スクリプト・ユニット・鍵・データ・ユーザーをすべて消して、公開リポジトリから入れ直す(新しい鍵、peers は手で配布) | 3クラスタとも参加・同期し(sys の rr 29行も一致)、Web も 200 に戻った。relay 用コンテナを再起動してアドレスが変わったが、`rqrelay-nft` が自動でルールを直した |
 
-## まだ入っていないもの
+## これからの検討
 
-- Web コンテナ(nginx)の設定例、証明書の再読み込みスクリプト
-- バックアップ(投票しない non-voter ノードを参加させて、そこでバックアップを取る想定)
-- 試験用の値(IP、ドメイン)を置き換え用の値に分けること
-
+- **止まったホストを DNS から外す**:今は手で `rr` から消します。
+  クライアントは、止まったホストに当たると、別のアドレスを試すか(ブラウザ)、送り直します(デバイスのサンプル)。
+  SORACOM Beam は止まったホストに当たっても別のアドレスを試さず、502 を返します。どちらの場合も、外せば、そもそも当たらなくなります。
+  自動で外すなら、外す判断を1か所(sys クラスタのリーダーなど)で行い、過半数が残る範囲に限るなど、誤って全部を外さない仕組みが必要です。
+- **バックアップ**:投票しない(non-voter)ノードを参加させ、そこでバックアップを取る想定です。投票しないので、止まっても過半数に影響しません。
+- **証明書の秘密鍵がデータベースに入っている**:`cert` 表には Web の証明書の秘密鍵が入っています。
+  sys クラスタの全ノードとそのバックアップに鍵があることになります。
+  sys に参加させるホストと、バックアップの置き場所は、鍵を置いてよい場所に限ってください。
+  ホスト間の通信路(rqrelay)は暗号化されていますが、各ホストのディスク上では暗号化していません。
+- **rqguard はホスト単位**:1つのアプリのクラスタが止まると、そのホストの Web 全体が RST になります。アプリごとに分けるのはこれからです。

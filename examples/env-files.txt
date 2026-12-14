@@ -1,0 +1,33 @@
+# Example settings for host1 (192.0.2.1) of 192.0.2.1 .. 192.0.2.3.
+# Each block is one file.
+
+# /etc/rqrelay/relay.env
+SELF=192.0.2.1
+LISTEN=127.0.0.1:14080
+
+# /etc/rqrelay/peers   (the same file on every host; "IP public-key [SNI]")
+# serial 2026010101
+192.0.2.1 <public key of host1>
+192.0.2.2 <public key of host2>
+192.0.2.3 <public key of host3>
+
+# /etc/rqlite/sys.env   (and t1.env etc.: one per cluster)
+NODE_ID=host1
+ADV=192.0.2.1
+JOIN=192.0.2.2:4002,192.0.2.3:4002
+IMAGE=docker.io/rqlite/rqlite@sha256:<digest>
+
+# /etc/rqguard.env   (RST on the web ports while an app cluster has no leader;
+#                     ALLOW: never blocked, e.g. the other hosts and your admin address)
+CLUSTERS=t1
+PORTS="80, 443"
+ALLOW="192.0.2.2, 192.0.2.3, 198.51.100.10"
+
+# /etc/rqlite/rqcert-export.env
+RELOAD="systemctl reload nginx"
+
+# /etc/rqrelay/nft.env   (only when nginx runs in a container and the
+#                         firewall drops by default)
+TABLE="inet filter"
+WEB=web
+LISTEN_IP=10.88.0.1

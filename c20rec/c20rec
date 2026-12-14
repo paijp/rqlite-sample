@@ -1,0 +1,202 @@
+#!/usr/bin/python3
+# c20rec: receiver for the shared-key ChaCha20-Poly1305 devices
+# (single-file-chacha20poly1305, PIC32MX + WROOM-02), stored in an app cluster.
+#
+# Request:  GET /wifi0/?id=<id>&key0c20=<hex of nonce(12) + ciphertext + tag(16)>
+# Plain HTTP: the shared key gives secrecy and authenticity.
+# The nonce grows for the life of the device (its last bit is a flag:
+# set = no reply wanted).  Per device the cluster keeps the last request
+# and the last reply:
+#   same nonce as the last one   -> a resend: the last reply again
+#   masked nonce larger           -> new: record + reply, written in one
+#                                    transaction that only succeeds if the
+#                                    last nonce is still what we read
+#                                    (compare-and-set)
+#   otherwise                     -> ignored (replay or a late request)
+# Two servers getting the same request at once: one wins the
+# compare-and-set, the other finds the nonce stored and returns its reply.
+#
+# Reply (echo mode): payload + "r" + the server's NAME, so the device
+# shows which server answered.
+#
+#   SOCK  unix socket   CLUSTER  app cluster (t1)   NAME  shown in replies
+# Keys: INSERT INTO c20_dev (id, key) VALUES ('<id>', '<64 hex>')
+import http.server, json, os, socketserver, struct, subprocess, sys, time, hmac
+from urllib.parse import urlparse, parse_qs
+
+SOCK = os.environ.get("SOCK", "/run/c20rec/c20rec.sock")
+CLUSTER = os.environ.get("CLUSTER", "t1")
+NAME = os.environ.get("NAME", os.uname().nodename)
+
+# --- ChaCha20-Poly1305 (RFC 8439), pure Python -----------------------------
+
+def _qr(s, a, b, c, d):
+    M = 0xffffffff
+    s[a] = (s[a] + s[b]) & M; s[d] ^= s[a]; s[d] = ((s[d] << 16) | (s[d] >> 16)) & M
+    s[c] = (s[c] + s[d]) & M; s[b] ^= s[c]; s[b] = ((s[b] << 12) | (s[b] >> 20)) & M
+    s[a] = (s[a] + s[b]) & M; s[d] ^= s[a]; s[d] = ((s[d] << 8) | (s[d] >> 24)) & M
+    s[c] = (s[c] + s[d]) & M; s[b] ^= s[c]; s[b] = ((s[b] << 7) | (s[b] >> 25)) & M
+
+def _block(key, counter, nonce):
+    st = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574] + \
+        list(struct.unpack("<8L", key)) + [counter] + list(struct.unpack("<3L", nonce))
+    w = st[:]
+    for _ in range(10):
+        _qr(w, 0, 4, 8, 12); _qr(w, 1, 5, 9, 13); _qr(w, 2, 6, 10, 14); _qr(w, 3, 7, 11, 15)
+        _qr(w, 0, 5, 10, 15); _qr(w, 1, 6, 11, 12); _qr(w, 2, 7, 8, 13); _qr(w, 3, 4, 9, 14)
+    return struct.pack("<16L", *[(a + b) & 0xffffffff for a, b in zip(w, st)])
+
+def chacha(key, nonce, data, counter=1):
+    out = bytearray()
+    for i in range(0, len(data), 64):
+        ks = _block(key, counter + i // 64, nonce)
+        out += bytes(x ^ y for x, y in zip(data[i:i + 64], ks))
+    return bytes(out)
+
+def poly1305(otk, msg):
+    r = int.from_bytes(otk[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    s = int.from_bytes(otk[16:], "little")
+    p = (1 << 130) - 5
+    a = 0
+    for i in range(0, len(msg), 16):
+        n = int.from_bytes(msg[i:i + 16] + b"\x01", "little")
+        a = (a + n) * r % p
+    return ((a + s) & ((1 << 128) - 1)).to_bytes(16, "little")
+
+def mac(key, nonce, ct, aad=b""):
+    otk = _block(key, 0, nonce)[:32]
+    pad = lambda b: b"\0" * (-len(b) % 16)
+    return poly1305(otk, aad + pad(aad) + ct + pad(ct) + struct.pack("<QQ", len(aad), len(ct)))
+
+# --- cluster -----------------------------------------------------------------
+
+def rq(path, stmts):
+    pid = subprocess.run(["podman", "inspect", "-f", "{{.State.Pid}}", "rq-%s-db" % CLUSTER],
+                         capture_output=True, text=True).stdout.strip()
+    if not pid or pid == "0":
+        raise RuntimeError("rqlite pod not running")
+    r = subprocess.run(["nsenter", "-t", pid, "-n", "curl", "-s", "-m", "8", "-XPOST",
+                        "http://127.0.0.1:4001" + path, "-H", "Content-Type: application/json",
+                        "-d", json.dumps(stmts)], capture_output=True, text=True)
+    res = json.loads(r.stdout)["results"]
+    for x in res:
+        if "error" in x:
+            raise RuntimeError(x["error"])
+    return res
+
+INIT = ["CREATE TABLE IF NOT EXISTS c20_dev (id TEXT PRIMARY KEY, key TEXT NOT NULL, "
+        "last_nonce TEXT NOT NULL DEFAULT '', last_resp TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS c20_rec (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, "
+        "nonce TEXT, payload TEXT, server TEXT, ts INTEGER)"]
+
+def dev(id_):
+    v = rq("/db/query?level=strong", [["SELECT key, last_nonce, last_resp FROM c20_dev WHERE id = ?", id_]])
+    rows = v[0].get("values") or []
+    return tuple(rows[0]) if rows else None
+
+def masked(n):   # n: 24 hex chars; clear the flag bit
+    return n[:23] + "%x" % (int(n[23], 16) & 0xe)
+
+def handle(id_, req_hex):
+    """returns (reply text or '', kind)"""
+    d = dev(id_)
+    if not d:
+        return "", "unknown id"
+    keyhex, last_nonce, last_resp = d
+    key = bytes.fromhex(keyhex)
+    raw = bytes.fromhex(req_hex)
+    nonce, body, tag = raw[:12], raw[12:-16], raw[-16:]
+    if not hmac.compare_digest(tag, mac(key, nonce, body)):
+        return "", "bad mac"
+    nh = nonce.hex()
+    if nh == last_nonce:
+        return last_resp, "resend"
+    if last_nonce and masked(nh) <= masked(last_nonce):
+        return "", "old nonce (last %s)" % last_nonce
+    pt = chacha(key, nonce, body)
+    # transport parameters (s<hex> ...) then payload, as in index.php
+    i = 0
+    while i < len(pt):
+        k = chr(pt[i])
+        if k == "=":
+            i += 1; break
+        if not ("G" <= k <= "Z" or "g" <= k <= "z"):
+            break
+        if i + 1 < len(pt) and pt[i + 1] == ord("="):
+            break
+        j = i + 1
+        while j < len(pt) and chr(pt[j]) in "0123456789abcdefABCDEF":
+            j += 1
+        if j == i + 1:
+            break
+        i = j
+    payload = pt[i:]
+    resp = ""
+    if not nonce[11] & 1:
+        rn = nonce[:11] + bytes([nonce[11] | 1])
+        ct = chacha(key, rn, payload + b"r" + NAME.encode())
+        resp = (rn + ct + mac(key, rn, ct)).hex()
+    r = rq("/db/execute?transaction", [
+        ["UPDATE c20_dev SET last_nonce = ?, last_resp = ? WHERE id = ? AND last_nonce = ?",
+         nh, resp, id_, last_nonce],
+        ["INSERT INTO c20_rec (id, nonce, payload, server, ts) SELECT ?, ?, ?, ?, ? "
+         "WHERE EXISTS (SELECT 1 FROM c20_dev WHERE id = ? AND last_nonce = ?)",
+         id_, nh, payload.hex(), NAME, int(time.time()), id_, nh]])
+    if r[0].get("rows_affected") == 1:
+        return resp, "new " + payload.decode("latin-1")
+    d = dev(id_)
+    if d and d[1] == nh:
+        return d[2], "resend (raced)"
+    return "", "lost race"
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        q = parse_qs(urlparse(self.path).query)
+        id_ = (q.get("id") or [""])[0]
+        rh = (q.get("key0c20") or [""])[0].lower()
+        try:
+            if not (4 <= len(id_) <= 32 and id_.isalnum()) or len(rh) < 56 or len(rh) % 2 \
+                    or any(c not in "0123456789abcdef" for c in rh):
+                code, resp, kind = 400, "", "bad request"
+            else:
+                resp, kind = handle(id_, rh)
+                code = 200
+        except Exception as e:
+            code, resp, kind = 503, "", "error %s" % e
+        body = ("key0c20=%s\n\n" % resp) if resp else ""
+        b = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+        sys.stderr.write("%s %s %s %s\n" % (NAME, id_, rh[:24], kind))
+        sys.stderr.flush()
+
+    def log_message(self, *a):
+        pass
+
+    def address_string(self):
+        return "unix"
+
+
+class S(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["selftest"]:
+        k = bytes(range(32)); n = bytes(12)
+        print(chacha(k, n, b"hello").hex(), mac(k, n, chacha(k, n, b"hello")).hex())
+        sys.exit(0)
+    if sys.argv[1:] == ["init"]:
+        print(rq("/db/execute", INIT)); sys.exit(0)
+    try:
+        os.unlink(SOCK)
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(SOCK), exist_ok=True)
+    srv = S(SOCK, H)
+    os.chmod(SOCK, 0o666)
+    srv.serve_forever()
