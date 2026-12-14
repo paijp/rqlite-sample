@@ -1,13 +1,24 @@
 /*
- * OtaFailover: OtaAgent plus a periodic "beat" that goes through numbered
- * SORACOM Beam HTTP entry points (/s0 .. /s9).  The device never knows
- * the real servers: the SORACOM console decides where each slot goes.
- * Each slot names one server (sN -> nN.<zone>, set in DNS), so a device
- * sticks to the slot that answered last and moves on only on failure
- * (anything but 2xx: Beam's 400 for an unset slot, 5xx, no answer).
- * The first slot is the home slot, IMEI % BEAT_SLOTS, which spreads devices
- * over the servers.  A device stays on its slot while powered (no periodic
- * return, so an outage does not make all devices come back at once).
+ * OtaFailover: OtaAgent plus a periodic "beat" sent through SORACOM Beam
+ * HTTP entry points.  The device never knows the real servers: the SORACOM
+ * console decides where an entry point goes.  Two ways (BEAT_SLOTS):
+ *
+ * 0 (default): one entry point (/s) whose destination is a DNS round-robin
+ *   name listing every server.  Beam picks one address per request, and
+ *   does not try another when that server fails (it answers 502), so the
+ *   device simply sends the same request again, up to BEAT_TRIES times.
+ *   While a majority of the servers is up (needed to write at all), each
+ *   try reaches a working server with probability above 1/2.
+ *
+ * N (slots): N entry points (/s0 .. /sN-1), each naming one server
+ *   (sN -> nN.<zone>, set in DNS).  A device sticks to the slot that
+ *   answered last and moves on only on failure (anything but 2xx: Beam's
+ *   400 for an unset slot, 5xx, no answer).  The first slot is the home
+ *   slot, IMEI % BEAT_SLOTS, which spreads devices over the servers.  A
+ *   device stays on its slot while powered (no periodic return, so an
+ *   outage does not make all devices come back at once).  This does not
+ *   depend on how Beam picks an address, and the console alone can move
+ *   a slot to another server.
  *
  * Idempotency: the server keeps a value per device that only grows.  A
  * record is sent as "<value> <imei> <payload>"; the server writes it only if
@@ -317,7 +328,8 @@ static bool run(char *line)
 }
 
 #define BEAT_BASE	"http://beam.soracom.io:8888/s"
-#define BEAT_SLOTS	3
+#define BEAT_SLOTS	0	/* 0: one entry point (/s); N: slots /s0 .. /sN-1 */
+#define BEAT_TRIES	4	/* tries per send with one entry point */
 static unsigned long beatEvery = 60000, beatLast, beatSeq;
 static int beatSlot, beatHome = -1;
 static unsigned long ctr;	/* value from the server; 0: ask for it */
@@ -332,16 +344,22 @@ static void beatSetHome()
 
 	if (Wio.GetIMEI(imei, sizeof(imei)) <= 0)
 		return;
+#if BEAT_SLOTS > 0
 	for (i = 0; imei[i]; i++)
 		if (imei[i] >= '0' && imei[i] <= '9')
 			r = (r * 10 + (imei[i] - '0')) % BEAT_SLOTS;
+	out("beat: imei %s, home slot s%d\n", imei, (int)r);
+#else
+	(void)i;
+	out("beat: imei %s, one entry point\n", imei);
+#endif
 	beatHome = beatSlot = (int)r;
-	out("beat: imei %s, home slot s%d\n", imei, beatHome);
 }
 
 /*
- * Send body through the slots, starting with the current one.  2xx and 409
- * are answers from the application; anything else moves to the next slot.
+ * Send body: through the slots, starting with the current one, or to the one
+ * entry point up to BEAT_TRIES times.  2xx and 409 are answers from the
+ * application; anything else moves to the next slot (or tries again).
  * Returns the status (-1: no answer anywhere), reply in rb.
  */
 static int send(const char *body, char *rb, int rbn)
@@ -350,9 +368,15 @@ static int send(const char *body, char *rb, int rbn)
 	int i, s, n, st = -1;
 	unsigned long t1;
 
+#if BEAT_SLOTS > 0
 	for (i = 0; i < BEAT_SLOTS; i++) {
 		s = (beatSlot + i) % BEAT_SLOTS;
 		snprintf(url, sizeof(url), BEAT_BASE "%d", s);
+#else
+	for (i = 0; i < BEAT_TRIES; i++) {
+		s = i;		/* shown as the try number */
+		snprintf(url, sizeof(url), "%s", BEAT_BASE);
+#endif
 		t1 = millis();
 		n = Ota.request("POST", url, body, strlen(body), rb, rbn, &st);
 		if (n >= 0 && ((st >= 200 && st < 300) || st == 409)) {
