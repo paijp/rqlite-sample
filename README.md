@@ -81,7 +81,7 @@ c20rec/     デバイスのサンプル(共有鍵の暗号、平文の HTTP)
 | `scripts/rqsys` | ホストの root から sys クラスタの HTTP API(pod 内の 4001)を呼ぶ |
 | `scripts/rqzone-export` | sys クラスタの `zone` と `rr` 表から named のゾーンファイルとゾーン一覧を生成(60秒ごと) |
 | `scripts/rqacme-hook` | certbot の DNS-01 用のフック。TXT を sys クラスタに書き、全 NS に反映されるまで待つ。発行した証明書を `cert` 表に保存 |
-| `scripts/rqcert-renew` | sys クラスタのリーダーのホストだけが、期限の近い証明書を certbot で更新する(どのホストの `/etc/letsencrypt` にも頼らない) |
+| `scripts/rqcert-renew` | 期限の近い証明書を、certbot のあるホストのどれか1台が更新する(sys クラスタのリースで1台に絞る。どのホストの `/etc/letsencrypt` にも頼らない) |
 | `scripts/rqcert-export` | `cert` 表の証明書を各ホストの `/etc/rqcert/<名前>/` に書き出し、変わったら `RELOAD` を実行 |
 | `scripts/rqpeers-export` | (選択、既定は無効)sys クラスタの `peer` 表から、シリアルが新しいときだけ relay の peers を書き出す(30秒ごと) |
 | `scripts/rqpeers` | sys クラスタの `peer` 表を編集する(`list`、`add`、`del`) |
@@ -243,7 +243,7 @@ rqlite は pod の中だけで待ち受け、ホストの外にも中にもポ�
 | `rqguard` | アプリ用クラスタにリーダーがいない間、Web のポートに RST を返す | `/etc/rqguard.env`:`ALLOW="<相手ホストの IP>, <管理用の接続元>"` |
 | `rqzone-export` | sys クラスタからゾーンファイルを書き出す | `/etc/rqlite/rqzone-export.env`(任意) |
 | `rqcert-export` | sys クラスタから証明書を書き出し、変わったら `RELOAD` を実行 | `/etc/rqlite/rqcert-export.env`:`RELOAD="systemctl reload nginx"` |
-| `rqcert-renew`(timer) | 1日2回。sys のリーダーのホストだけが、残り30日を切った証明書を更新する。どのホストでも、残り14日を切ると失敗(`systemctl --failed` に出る) | `/etc/rqlite/rqcert-renew.env`(任意):`EMAIL=`、`RENEW_DAYS=30`、`WARN_DAYS=14` |
+| `rqcert-renew`(timer) | 1日2回。certbot のあるホストのうち、リースを取れた1台が、残り30日を切った証明書を更新する。どのホストでも、残り14日を切ると失敗(`systemctl --failed` に出る) | `/etc/rqlite/rqcert-renew.env`(任意):`EMAIL=`、`RENEW_DAYS=30`、`WARN_DAYS=14`、`LEASE=3600` |
 | `rqpeers-export` | (任意)peers を sys クラスタから書き出す。`/etc/rqrelay/peers-from-db` がなければ起動しない | なし |
 | `rqrelay-nft` | (必要な場合だけ)下記参照 | `/etc/rqrelay/nft.env` |
 
@@ -307,18 +307,22 @@ certbot certonly --manual --preferred-challenges dns \
 ```sh
 systemctl disable --now certbot-renew.timer   # パッケージが入れるタイマー。使わない
 systemctl enable --now rqcert-renew.timer
-rqcert-renew --dry-run                         # リーダーのホストで:ステージング環境で試す
+rqcert-renew --dry-run                         # certbot のあるホストで:ステージング環境で試す
 ```
 
-- 動くのは、sys クラスタのリーダーになっているホストだけです。どのホストが残っていても、過半数が動いていれば、1台が更新します。
+- 更新が必要な証明書を見つけた、certbot のあるホストが、sys クラスタの `cert_lease` 表の1行(リース)を取ります。
+  取れたホストだけが更新し、ほかのホストは飛ばします。書き込みには過半数が要るので、2台が同時に取ることはありません。
+- 更新が終われば、リースを手放します。取ったホストが途中で止まっても、`LEASE` 秒(既定1時間)で切れて、別のホストが取ります。
+- certbot のないホストは何もしません。certbot のあるホストが1台でも動いていれば更新されます。sys クラスタのリーダーがどのホストかには関係ありません。
 - 更新する名前は `cert` 表の証明書から読み、certbot のアカウントもなければその場で作ります。
-  そのため、最初に発行したホストを外しても更新は続きます。certbot は**全ホストに**入れておきます。
+  そのため、最初に発行したホストを外しても更新は続きます。certbot は、できれば2台以上に入れておきます。
 - 期限の近い証明書があると、全ホストで `rqcert-renew.service` が失敗します。更新が止まっていることに気づけます。
 - DNS-01 のフック(`rqacme-hook auth`)は、応答する NS がすべて TXT を返すまで待ちます。止まっていて応答しない NS は待ちません。
 
-**試験**:最初に発行したホストとは別の、certbot の状態を持たないホストがリーダーのときに、`--dry-run` と実際の更新の両方が通りました。
-新しい証明書は表を経由して3台すべてに配られました。
-certbot のないホストがリーダーのときは、`this host is the sys leader but has no certbot` で失敗し、ほかのホストは何もしませんでした。
+**試験(3台、1台は certbot なし)**:
+- 最初に発行したホストとは別の、certbot の状態を持たないホストで、`--dry-run` と実際の更新の両方が通りました。新しい証明書は表を経由して3台すべてに配られました。
+- certbot のないホストが sys のリーダーのまま、3台で同時に `--dry-run` を実行すると、1台だけがリースを取って更新し、もう1台は `lease held by ...: skipping`、certbot のないホストは何もしませんでした。
+- 止まったホストがリースを持ったままの状態を作ると、別のホストは期限まで待ち、期限が切れてからリースを取って更新しました。
 メモリが 512MB 程度のホストでは、EPEL からの `dnf install certbot` がメモリ不足で止まることがありました。
 
 nginx の設定は `examples/nginx-rqrelay.conf`(ホスト間の通信)と `examples/nginx-app.conf`(アプリ)を参照してください。
