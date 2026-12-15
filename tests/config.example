@@ -1,0 +1,14 @@
+# tests/config: copy this file to tests/config and fill in your hosts.
+# The tests run on an admin machine that can `ssh <host> sudo ...` to every host.
+
+HOSTS="host1 host2 host3"          # ssh names of the hosts
+
+# Per host: its public IP and the SNI its relay answers to (as in the peers file).
+IP_host1=192.0.2.1;  SNI_host1=rqrelay
+IP_host2=192.0.2.2;  SNI_host2=rqrelay
+IP_host3=192.0.2.3;  SNI_host3=rqrelay
+
+CLUSTER=t1                         # app cluster used by failover.sh and rqguard.sh
+ADMIN_IP=198.51.100.10             # this machine's address as the hosts see it
+# rqguard.sh: a URL served on 443 by the host under test (e.g. a vps-mcp endpoint).
+GUARD_URL=https://app.example.org/

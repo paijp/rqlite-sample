@@ -73,6 +73,7 @@ rqrelay/    Go program that carries rqlite's raft traffic (4002) between hosts (
 systemd/    systemd units (rqlite is rqlite@<cluster>, one per cluster)
 scripts/    DNS, certificate, peers and rqguard scripts (see the table)
 examples/   nginx and configuration file examples
+tests/      integration tests against real hosts (see tests/README.md)
 wiolte/     device sample (Wio LTE, through SORACOM Beam)
 c20rec/     device sample (shared-key encryption over plain HTTP)
 ```
